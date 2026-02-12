@@ -1,0 +1,75 @@
+{
+  "alert": {
+    "name": "AuthServiceCriticalFailure",
+    "severity": "critical",
+    "service": "auth-service",
+    "environment": "production",
+    "region": "us-west-2",
+    "timestamp": "2026-02-13T09:15:30Z",
+    "status": "firing",
+    "annotations": {
+      "summary": "Authentication service returning 100% error rate on login endpoint",
+      "description": "All requests to /api/auth/login are failing with HTTP 500 errors. The auth-service is throwing a TypeError: Cannot read property 'id' of null, indicating a null pointer exception in the session management code path. User authentication is completely unavailable."
+    },
+    "labels": {
+      "alertname": "AuthServiceCriticalFailure",
+      "cluster": "prod-us-west-2",
+      "namespace": "auth",
+      "pod": "auth-service-5d8c7f9b64-q3km9",
+      "instance": "10.1.15.42:3000"
+    },
+    "metrics": {
+      "error_rate_percent": {
+        "baseline": 0.1,
+        "current": 100.0,
+        "threshold": 5.0,
+        "unit": "percent"
+      },
+      "http_500_count": {
+        "current": 3847,
+        "window": "5m",
+        "unit": "count"
+      },
+      "successful_logins": {
+        "baseline_per_minute": 420,
+        "current_per_minute": 0,
+        "unit": "logins_per_minute"
+      },
+      "latency_p95_ms": {
+        "baseline": 85,
+        "current": 12,
+        "unit": "milliseconds",
+        "note": "Low latency because requests fail immediately before completing"
+      },
+      "active_sessions": {
+        "baseline": 24500,
+        "current": 18200,
+        "trend": "declining",
+        "unit": "sessions",
+        "note": "Sessions expiring and not being renewed due to login failure"
+      }
+    },
+    "related_alerts": [
+      {
+        "name": "HighHTTP5xxRate",
+        "severity": "critical",
+        "timestamp": "2026-02-13T09:15:00Z",
+        "message": "HTTP 5xx error rate at 100% for auth-service /api/auth/login endpoint"
+      },
+      {
+        "name": "ActiveSessionCountDeclining",
+        "severity": "warning",
+        "timestamp": "2026-02-13T09:20:00Z",
+        "message": "Active session count dropped by 25.7% in the last 10 minutes"
+      },
+      {
+        "name": "DownstreamServiceDegradation",
+        "severity": "warning",
+        "timestamp": "2026-02-13T09:18:00Z",
+        "message": "Multiple downstream services reporting authentication failures"
+      }
+    ],
+    "runbook_url": "https://wiki.internal.example.com/runbooks/auth-service-failures",
+    "dashboard_url": "https://grafana.internal.example.com/d/auth-service/overview?orgId=1&from=now-1h&to=now"
+  }
+}

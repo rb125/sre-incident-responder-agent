@@ -1,0 +1,278 @@
+# =============================================================================
+# GitLab CI/CD Pipeline Configuration
+# =============================================================================
+# SRE Incident Responder Agent
+#
+# Stages:
+#   lint        - Code quality checks (flake8, yamllint)
+#   test        - Unit tests with pytest
+#   integration - Full integration flow validation
+# =============================================================================
+
+stages:
+  - lint
+  - test
+  - integration
+
+# ---------------------------------------------------------------------------
+# Global defaults
+# ---------------------------------------------------------------------------
+
+default:
+  image: python:3.11-slim
+  before_script:
+    - pip install --quiet --upgrade pip
+    - pip install --quiet -r requirements.txt
+
+# Cache pip downloads between jobs to speed up pipeline runs.
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.pip-cache"
+
+cache:
+  key: pip-${CI_COMMIT_REF_SLUG}
+  paths:
+    - .pip-cache/
+
+# =============================================================================
+# Stage: lint
+# =============================================================================
+
+flake8:
+  stage: lint
+  script:
+    - pip install --quiet flake8
+    - echo "Running flake8 on agent scripts..."
+    - flake8 agents/ scripts/
+      --max-line-length=120
+      --extend-ignore=E203,W503
+      --exclude=__pycache__,*.pyc
+      --count
+      --statistics
+  allow_failure: false
+  artifacts:
+    when: on_failure
+    paths:
+      - flake8-report.txt
+    expire_in: 7 days
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+yamllint:
+  stage: lint
+  script:
+    - pip install --quiet yamllint
+    - echo "Validating agent configuration YAML files..."
+    - yamllint
+      --strict
+      -d "{extends: default, rules: {line-length: {max: 120}, truthy: disable}}"
+      agents/alert-orchestrator/agent.yml
+      agents/context-collector/agent.yml
+      agents/root-cause-analyzer/agent.yml
+      agents/fix-proposer/agent.yml
+  allow_failure: false
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+yaml-syntax-check:
+  stage: lint
+  script:
+    - echo "Verifying all agent YAML configs parse without errors..."
+    - python3 -c "
+      import yaml, sys;
+      configs = [
+        'agents/alert-orchestrator/agent.yml',
+        'agents/context-collector/agent.yml',
+        'agents/root-cause-analyzer/agent.yml',
+        'agents/fix-proposer/agent.yml',
+      ];
+      errors = 0;
+      for path in configs:
+        try:
+          with open(path) as f:
+            data = yaml.safe_load(f);
+          assert data.get('name'), f'Missing name field in {path}';
+          assert data.get('triggers'), f'Missing triggers field in {path}';
+          assert data.get('tools'), f'Missing tools field in {path}';
+          assert data.get('workflow'), f'Missing workflow field in {path}';
+          print(f'  OK: {path} (name={data[\"name\"]}, tools={len(data[\"tools\"])}, steps={len(data[\"workflow\"])})');
+        except Exception as e:
+          print(f'  FAIL: {path} -- {e}');
+          errors += 1;
+      if errors:
+        print(f'\n{errors} config(s) failed validation.');
+        sys.exit(1);
+      print('\nAll agent configs validated successfully.');
+      "
+  allow_failure: false
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# =============================================================================
+# Stage: test
+# =============================================================================
+
+unit-tests:
+  stage: test
+  script:
+    - echo "Running unit tests with pytest..."
+    - pytest agents/ -v --tb=short --junitxml=test-results/junit.xml
+  artifacts:
+    when: always
+    paths:
+      - test-results/
+    reports:
+      junit: test-results/junit.xml
+    expire_in: 30 days
+  allow_failure: false
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+test-alert-orchestrator:
+  stage: test
+  script:
+    - echo "Running Alert Orchestrator tests..."
+    - pytest agents/alert-orchestrator/tests/ -v --tb=short
+      --junitxml=test-results/alert-orchestrator.xml
+  artifacts:
+    when: always
+    paths:
+      - test-results/
+    reports:
+      junit: test-results/alert-orchestrator.xml
+    expire_in: 30 days
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+test-context-collector:
+  stage: test
+  script:
+    - echo "Running Context Collector tests..."
+    - pytest agents/context-collector/tests/ -v --tb=short
+      --junitxml=test-results/context-collector.xml
+  artifacts:
+    when: always
+    paths:
+      - test-results/
+    reports:
+      junit: test-results/context-collector.xml
+    expire_in: 30 days
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+test-root-cause-analyzer:
+  stage: test
+  script:
+    - echo "Running Root Cause Analyzer tests..."
+    - pytest agents/root-cause-analyzer/tests/ -v --tb=short
+      --junitxml=test-results/root-cause-analyzer.xml
+  artifacts:
+    when: always
+    paths:
+      - test-results/
+    reports:
+      junit: test-results/root-cause-analyzer.xml
+    expire_in: 30 days
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+test-fix-proposer:
+  stage: test
+  script:
+    - echo "Running Fix Proposer tests..."
+    - pytest agents/fix-proposer/tests/ -v --tb=short
+      --junitxml=test-results/fix-proposer.xml
+  artifacts:
+    when: always
+    paths:
+      - test-results/
+    reports:
+      junit: test-results/fix-proposer.xml
+    expire_in: 30 days
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+# =============================================================================
+# Stage: integration
+# =============================================================================
+
+integration-dry-run:
+  stage: integration
+  script:
+    - echo "Running integration test in dry-run mode..."
+    - echo "Step 1: Verify incident simulator produces valid payloads"
+    - python3 scripts/simulate_incident.py --type database_timeout
+      | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['type']=='database_timeout'; assert d['severity']=='critical'; print('  OK: database_timeout payload valid')"
+    - python3 scripts/simulate_incident.py --type auth_crash
+      | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['type']=='auth_crash'; assert d['severity']=='critical'; print('  OK: auth_crash payload valid')"
+    - python3 scripts/simulate_incident.py --type memory_leak
+      | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['type']=='memory_leak'; assert d['severity']=='high'; print('  OK: memory_leak payload valid')"
+    - echo ""
+    - echo "Step 2: Verify commit risk scorer works with sample data"
+    - python3 agents/root-cause-analyzer/scripts/commit_risk_scorer.py
+      --commits examples/sample-incident-1/commits.json
+      --error-logs examples/sample-incident-1/logs.txt
+      --incident-time "2025-01-15T10:30:00Z"
+      | python3 -c "import json,sys; d=json.load(sys.stdin); assert 'scored_commits' in d; assert 'top_suspect' in d; print(f'  OK: Scored {d[\"metadata\"][\"scored_commits\"]} commits, top suspect risk={d[\"top_suspect\"].get(\"risk_score\", \"N/A\")}')"
+    - echo ""
+    - echo "Step 3: Verify all agent configs reference valid scripts"
+    - python3 -c "
+      import yaml, os, sys;
+      errors = 0;
+      for agent_dir in ['alert-orchestrator', 'context-collector', 'root-cause-analyzer', 'fix-proposer']:
+        config_path = f'agents/{agent_dir}/agent.yml';
+        with open(config_path) as f:
+          config = yaml.safe_load(f);
+        for tool in config.get('tools', []):
+          if tool.get('type') == 'script':
+            script_path = f'agents/{agent_dir}/{tool[\"script\"]}';
+            if os.path.exists(script_path):
+              print(f'  OK: {script_path}');
+            else:
+              print(f'  FAIL: {script_path} not found');
+              errors += 1;
+          if tool.get('type') == 'prompt':
+            prompt_path = f'agents/{agent_dir}/{tool[\"prompt_file\"]}';
+            if os.path.exists(prompt_path):
+              print(f'  OK: {prompt_path}');
+            else:
+              print(f'  FAIL: {prompt_path} not found');
+              errors += 1;
+      if errors:
+        sys.exit(1);
+      print('\nAll script and prompt references validated.');
+      "
+    - echo ""
+    - echo "Integration dry-run completed successfully."
+  artifacts:
+    when: always
+    paths:
+      - test-results/
+    expire_in: 30 days
+  allow_failure: false
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+
+integration-full-flow:
+  stage: integration
+  script:
+    - echo "Running full integration flow test..."
+    - DRY_RUN=1 SKIP_UNIT_TESTS=1 bash scripts/test_full_flow.sh
+  artifacts:
+    when: always
+    paths:
+      - test-results/
+    expire_in: 30 days
+  allow_failure: true
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      when: manual

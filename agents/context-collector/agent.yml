@@ -1,0 +1,463 @@
+# =============================================================================
+# Context Collector Agent Configuration
+# =============================================================================
+# Part of: SRE Incident Responder - GitLab Duo Agent Platform
+#
+# This agent gathers all relevant context needed for root cause analysis of a
+# production incident. It is triggered by the Alert Orchestrator after an
+# incident has been validated and an issue created. It fetches recent commits
+# with diffs, CI/CD job logs, pipeline run history, and deployment records,
+# then packages everything into a structured context bundle for the Root Cause
+# Analyzer agent.
+# =============================================================================
+
+name: context-collector
+version: "1.0.0"
+description: >
+  Collects and packages all relevant project context for incident
+  investigation. Fetches recent commits with diffs, CI job logs, pipeline
+  history, and deployment records, then emits a structured context bundle
+  consumed by the Root Cause Analyzer agent.
+
+# -----------------------------------------------------------------------------
+# Triggers
+# -----------------------------------------------------------------------------
+# Activated exclusively by the investigation_started event emitted by the
+# Alert Orchestrator agent after it has validated an alert and created an
+# incident tracking issue.
+
+triggers:
+  - type: custom_event
+    event_name: investigation_started
+    source_agent: alert-orchestrator
+    description: >
+      Fired by the Alert Orchestrator once an incoming alert has been
+      validated and an incident tracking issue has been created. The event
+      payload carries the full incident metadata needed to scope the context
+      collection (affected service, severity, timestamps, issue reference).
+    payload_schema:
+      required_fields:
+        - name: incident_issue_id
+          type: string
+          description: IID of the GitLab issue tracking this incident.
+        - name: incident_issue_url
+          type: string
+          format: url
+          description: Web URL of the incident tracking issue.
+        - name: severity
+          type: string
+          enum: [critical, high]
+          description: Validated severity level of the incident.
+        - name: service
+          type: string
+          description: >
+            Name of the affected service or component. Used to filter
+            commits, jobs, and deployments to the relevant scope.
+        - name: timestamp
+          type: string
+          format: iso8601
+          description: Time the original alert was generated.
+      optional_fields:
+        - name: message
+          type: string
+          description: Human-readable alert summary.
+        - name: source
+          type: string
+          description: Originating monitoring system.
+        - name: metrics
+          type: object
+          description: Key performance indicators at alert time.
+        - name: alert_id
+          type: string
+          description: Unique identifier from the source alerting system.
+        - name: validation_confidence
+          type: number
+          description: >
+            Confidence score (0.0-1.0) from the alert validation step.
+
+# -----------------------------------------------------------------------------
+# Tools
+# -----------------------------------------------------------------------------
+# Discrete capabilities the agent invokes during its workflow. Each tool maps
+# to either a GitLab API call or a local script execution.
+
+tools:
+  # -- Recent commits with diffs -----------------------------------------------
+  - name: fetch_recent_commits
+    type: script
+    description: >
+      Retrieves the last N commits on the target branch with full diff
+      statistics and patch content. Commit diffs are critical for identifying
+      which code changes may have introduced the incident.
+    script: scripts/fetch_commits.py
+    inputs:
+      - name: since_time
+        type: string
+        format: iso8601
+        description: >
+          Fetch commits created after this timestamp. Defaults to 24 hours
+          before the incident timestamp if not provided.
+      - name: count
+        type: integer
+        default: 10
+        description: Maximum number of commits to retrieve.
+      - name: branch
+        type: string
+        default: main
+        description: Branch to fetch commits from.
+    outputs:
+      - name: commits
+        type: array
+        description: >
+          List of commit objects, each containing sha, author, message,
+          created_at, stats (additions, deletions, total), and diff content.
+    timeout_seconds: 30
+
+  # -- CI job logs --------------------------------------------------------------
+  - name: fetch_logs
+    type: script
+    description: >
+      Fetches raw log output from CI/CD jobs associated with recent pipeline
+      runs. Filters jobs by name when the affected service is known, and
+      extracts log lines within the incident time window.
+    script: scripts/fetch_logs.py
+    inputs:
+      - name: pipeline_ids
+        type: array
+        description: >
+          List of pipeline IDs whose job logs should be fetched. If empty,
+          the script discovers recent pipelines automatically.
+      - name: service
+        type: string
+        description: >
+          Affected service name. Used to filter jobs by name pattern
+          (e.g., jobs containing "deploy-payment-api").
+      - name: since_time
+        type: string
+        format: iso8601
+        description: Only include log lines after this timestamp.
+      - name: until_time
+        type: string
+        format: iso8601
+        description: Only include log lines before this timestamp.
+    outputs:
+      - name: job_logs
+        type: array
+        description: >
+          List of job log objects, each containing job_id, job_name,
+          pipeline_id, status, and raw log text.
+    timeout_seconds: 60
+
+  # -- Pipeline run history ----------------------------------------------------
+  - name: fetch_pipeline_runs
+    type: gitlab_api
+    description: >
+      Retrieves the last N pipeline runs for the project, providing an
+      overview of recent CI/CD activity including pass/fail status,
+      durations, and triggering commits.
+    api: pipelines
+    action: list
+    parameters:
+      per_page: 5
+      order_by: id
+      sort: desc
+      ref: "{{ branch | default('main') }}"
+    outputs:
+      - name: pipelines
+        type: array
+        description: >
+          List of pipeline objects with id, status, ref, sha, created_at,
+          updated_at, duration, and web_url.
+
+  # -- Deployment history ------------------------------------------------------
+  - name: fetch_deployment_history
+    type: gitlab_api
+    description: >
+      Retrieves recent deployments to production and staging environments.
+      Deployment timing relative to the incident timestamp helps identify
+      if a recent deploy introduced the fault.
+    api: deployments
+    action: list
+    parameters:
+      environment: "production"
+      per_page: 10
+      order_by: created_at
+      sort: desc
+    outputs:
+      - name: deployments
+        type: array
+        description: >
+          List of deployment objects with id, status, environment,
+          created_at, deployed_by, commit sha, and ref.
+
+# -----------------------------------------------------------------------------
+# Context
+# -----------------------------------------------------------------------------
+# Static and semi-static data sources loaded before the workflow executes.
+# These give the agent structural understanding of the project.
+
+context:
+  # -- Project structure -------------------------------------------------------
+  - name: project_structure
+    type: file_tree
+    description: >
+      High-level directory structure of the project repository. Helps the
+      agent understand which paths relate to which services and map commit
+      diffs to affected components.
+    source: /
+    max_depth: 3
+    exclude:
+      - node_modules
+      - vendor
+      - .git
+      - __pycache__
+      - "*.pyc"
+    refresh_interval: 3600
+
+  # -- Service dependencies ----------------------------------------------------
+  - name: service_dependencies
+    type: knowledge_base
+    description: >
+      Mapping of services to their upstream and downstream dependencies.
+      Used to assess blast radius and identify related services that may
+      also be affected by the incident.
+    source: .gitlab/service-dependencies.yml
+    refresh_interval: 3600
+    schema:
+      services:
+        description: >
+          Dictionary keyed by service name. Each entry lists the service's
+          dependencies, dependents, deployment environment, and owning team.
+      critical_paths:
+        description: >
+          Ordered lists of services forming critical request paths. If any
+          service on a critical path is affected, all downstream services
+          are considered at risk.
+
+# -----------------------------------------------------------------------------
+# Workflow
+# -----------------------------------------------------------------------------
+# Ordered steps executed when the investigation_started event is received.
+# Each step references a tool and may store outputs for subsequent steps.
+
+workflow:
+  # Step 1: Receive and extract incident metadata
+  - step: receive_metadata
+    description: >
+      Extract incident metadata from the trigger event payload. Compute
+      the lookback window for context collection based on the incident
+      timestamp and severity (critical = 6h lookback, high = 24h lookback).
+    actions:
+      - action: set_variable
+        name: service
+        value: "{{ trigger.payload.service }}"
+      - action: set_variable
+        name: incident_time
+        value: "{{ trigger.payload.timestamp }}"
+      - action: set_variable
+        name: lookback_hours
+        value: "{{ 6 if trigger.payload.severity == 'critical' else 24 }}"
+      - action: set_variable
+        name: since_time
+        value: "{{ trigger.payload.timestamp | dateadd(-lookback_hours, 'hours') | isoformat }}"
+      - action: set_variable
+        name: incident_issue_id
+        value: "{{ trigger.payload.incident_issue_id }}"
+    on_failure: abort
+    timeout_seconds: 5
+
+  # Step 2: Update the incident issue to indicate collection has started
+  - step: update_issue_started
+    description: >
+      Post a comment on the incident tracking issue to indicate that
+      context collection is underway. This keeps human responders informed.
+    actions:
+      - action: gitlab_api
+        api: issue_notes
+        method: create
+        parameters:
+          issue_iid: "{{ incident_issue_id }}"
+          body: |
+            ## Context Collection Started
+
+            | Parameter | Value |
+            |-----------|-------|
+            | **Service** | {{ service }} |
+            | **Lookback window** | {{ lookback_hours }} hours |
+            | **Since** | {{ since_time }} |
+            | **Agent** | context-collector v1.0.0 |
+
+            Collecting commits, logs, pipelines, and deployments...
+    on_failure: continue
+    timeout_seconds: 10
+
+  # Step 3: Fetch recent commits with diffs
+  - step: collect_commits
+    description: >
+      Retrieve the last 10 commits on the main branch since the computed
+      lookback time. Each commit includes full diff content for later
+      analysis by the Root Cause Analyzer.
+    actions:
+      - tool: fetch_recent_commits
+        inputs:
+          since_time: "{{ since_time }}"
+          count: 10
+          branch: main
+        store_as: commits_result
+    on_failure: continue
+    timeout_seconds: 30
+
+  # Step 4: Fetch CI job logs
+  - step: collect_logs
+    description: >
+      Fetch raw log output from CI jobs in recent pipelines. Filter by
+      service name when possible to reduce noise and focus on the most
+      relevant log data.
+    actions:
+      - tool: fetch_logs
+        inputs:
+          pipeline_ids: "{{ pipelines_result.pipelines | map(attribute='id') | list if pipelines_result is defined else [] }}"
+          service: "{{ service }}"
+          since_time: "{{ since_time }}"
+          until_time: "{{ incident_time }}"
+        store_as: logs_result
+    on_failure: continue
+    timeout_seconds: 60
+
+  # Step 5: Fetch pipeline run history
+  - step: collect_pipelines
+    description: >
+      Retrieve the last 5 pipeline runs to understand recent CI/CD
+      activity and identify any failures that preceded the incident.
+    actions:
+      - tool: fetch_pipeline_runs
+        store_as: pipelines_result
+    on_failure: continue
+    timeout_seconds: 15
+
+  # Step 6: Fetch deployment history
+  - step: collect_deployments
+    description: >
+      Retrieve recent deployments to production. Deployment timing relative
+      to the incident is a primary signal for deploy-related regressions.
+    actions:
+      - tool: fetch_deployment_history
+        store_as: deployments_result
+    on_failure: continue
+    timeout_seconds: 15
+
+  # Step 7: Package context bundle
+  - step: package_context
+    description: >
+      Assemble all collected data into a single structured context bundle.
+      This bundle is the primary input for the Root Cause Analyzer agent.
+    actions:
+      - action: set_variable
+        name: context_bundle
+        value:
+          incident:
+            issue_id: "{{ incident_issue_id }}"
+            issue_url: "{{ trigger.payload.incident_issue_url }}"
+            severity: "{{ trigger.payload.severity }}"
+            service: "{{ service }}"
+            message: "{{ trigger.payload.message | default('') }}"
+            timestamp: "{{ incident_time }}"
+            source: "{{ trigger.payload.source | default('unknown') }}"
+            metrics: "{{ trigger.payload.metrics | default({}) }}"
+          commits: "{{ commits_result.commits | default([]) }}"
+          job_logs: "{{ logs_result.job_logs | default([]) }}"
+          pipelines: "{{ pipelines_result.pipelines | default([]) }}"
+          deployments: "{{ deployments_result.deployments | default([]) }}"
+          collection_metadata:
+            lookback_hours: "{{ lookback_hours }}"
+            since_time: "{{ since_time }}"
+            collected_at: "{{ now | isoformat }}"
+    on_failure: abort
+    timeout_seconds: 5
+
+  # Step 8: Update issue with collection summary
+  - step: update_issue_completed
+    description: >
+      Post a summary comment on the incident issue with counts of
+      collected artifacts. Helps human responders gauge data availability.
+    actions:
+      - action: gitlab_api
+        api: issue_notes
+        method: create
+        parameters:
+          issue_iid: "{{ incident_issue_id }}"
+          body: |
+            ## Context Collection Complete
+
+            | Data Source | Count |
+            |------------|-------|
+            | **Commits** | {{ context_bundle.commits | length }} |
+            | **Job Logs** | {{ context_bundle.job_logs | length }} |
+            | **Pipelines** | {{ context_bundle.pipelines | length }} |
+            | **Deployments** | {{ context_bundle.deployments | length }} |
+
+            Handing off to Root Cause Analyzer...
+    on_failure: continue
+    timeout_seconds: 10
+
+  # Step 9: Emit context_collected event
+  - step: emit_context_collected
+    description: >
+      Emit the context_collected event with the full context bundle. This
+      activates the Root Cause Analyzer agent to begin analysis.
+    actions:
+      - action: emit_event
+        event_name: context_collected
+        payload:
+          incident_issue_id: "{{ incident_issue_id }}"
+          incident_issue_url: "{{ trigger.payload.incident_issue_url }}"
+          severity: "{{ trigger.payload.severity }}"
+          service: "{{ service }}"
+          context_bundle: "{{ context_bundle }}"
+    on_failure: abort
+    timeout_seconds: 10
+
+  # Step 10: Log completion
+  - step: log_completion
+    description: >
+      Record that context collection finished successfully and the
+      context_collected event has been emitted.
+    actions:
+      - action: log
+        level: info
+        message: >
+          Context collection complete for incident {{ incident_issue_id }}
+          (service={{ service }}). Collected {{ context_bundle.commits | length }}
+          commits, {{ context_bundle.job_logs | length }} job logs,
+          {{ context_bundle.pipelines | length }} pipelines,
+          {{ context_bundle.deployments | length }} deployments.
+          Emitted context_collected event.
+
+# -----------------------------------------------------------------------------
+# Settings
+# -----------------------------------------------------------------------------
+settings:
+  # Maximum time the entire workflow may run before being killed.
+  max_execution_time_seconds: 180
+
+  # Retry policy for transient failures (network errors, API rate limits).
+  retry:
+    max_attempts: 3
+    backoff_seconds: 2
+    backoff_multiplier: 2
+    retryable_errors:
+      - timeout
+      - rate_limit
+      - server_error
+
+  # Logging verbosity.
+  log_level: info
+
+  # Notifications on failure.
+  notifications:
+    on_failure:
+      - type: slack
+        channel_env: SLACK_AGENT_ERRORS_CHANNEL
+        message: >
+          Context Collector failed for incident {{ incident_issue_id }}
+          (service={{ service }}): {{ error.message }}

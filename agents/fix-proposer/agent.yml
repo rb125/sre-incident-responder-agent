@@ -1,0 +1,607 @@
+# =============================================================================
+# Fix Proposer Agent Configuration
+# =============================================================================
+# Part of: SRE Incident Responder - GitLab Duo Agent Platform
+#
+# This agent receives the completed Root Cause Analysis from the Root Cause
+# Analyzer agent and proposes automated remediation. Based on the confidence
+# level of the RCA, it determines the appropriate fix strategy: automatic
+# revert, revert with human review, or investigation-only guidance. It creates
+# revert branches and merge requests via the GitLab API, triggers CI pipelines
+# to validate the fix, and posts the full RCA report with remediation details
+# to the incident tracking issue.
+# =============================================================================
+
+name: fix-proposer
+version: "1.0.0"
+description: >
+  Proposes and executes automated fixes for production incidents based on the
+  Root Cause Analysis report. Determines fix strategy by RCA confidence level,
+  creates revert merge requests, triggers CI validation, and posts structured
+  remediation plans to the incident tracking issue.
+
+# -----------------------------------------------------------------------------
+# Triggers
+# -----------------------------------------------------------------------------
+# Activated exclusively by the rca_completed event emitted by the Root Cause
+# Analyzer agent after it has identified the most likely root cause commit and
+# generated a full RCA report.
+
+triggers:
+  - type: custom_event
+    event_name: rca_completed
+    source_agent: root-cause-analyzer
+    description: >
+      Fired by the Root Cause Analyzer once it has completed analysis and posted
+      the RCA report to the incident issue. The event payload carries the full
+      RCA report, the top suspect commit with confidence score, all scored
+      hypotheses, the correlation matrix, and the original context bundle.
+    payload_schema:
+      required_fields:
+        - name: incident_issue_id
+          type: string
+          description: IID of the GitLab issue tracking this incident.
+        - name: incident_issue_url
+          type: string
+          format: url
+          description: Web URL of the incident tracking issue.
+        - name: severity
+          type: string
+          enum: [critical, high]
+          description: Validated severity level of the incident.
+        - name: service
+          type: string
+          description: Name of the affected service or component.
+        - name: rca_report
+          type: string
+          description: >
+            Full Root Cause Analysis report in Markdown format as posted to the
+            incident tracking issue.
+        - name: top_suspect
+          type: object
+          description: >
+            The highest-confidence hypothesis including sha, confidence score,
+            summary, causal chain, and proposed fix.
+        - name: scored_hypotheses
+          type: array
+          description: >
+            All hypotheses ranked by confidence after scoring and timeline
+            cross-referencing.
+        - name: context_bundle
+          type: object
+          description: >
+            Original context bundle from the Context Collector containing
+            commits, job logs, pipelines, and deployment records.
+      optional_fields:
+        - name: correlation_matrix
+          type: array
+          description: >
+            Error-commit correlation data from the Root Cause Analyzer.
+
+# -----------------------------------------------------------------------------
+# Tools
+# -----------------------------------------------------------------------------
+# Discrete capabilities the agent invokes during its workflow. Each tool maps
+# to either a prompt-backed LLM call or a local script execution.
+
+tools:
+  # -- Revert MR creation -----------------------------------------------------
+  - name: create_revert_mr
+    type: script
+    description: >
+      Creates a revert branch from the default branch via the GitLab API,
+      reverts the suspect commit on that branch, and opens a merge request
+      with a structured description including the RCA summary, test status
+      placeholder, and rollout plan. All operations use the GitLab REST API
+      rather than local git commands.
+    script: scripts/create_revert.py
+    inputs:
+      - name: commit_sha
+        type: string
+        description: >
+          Full SHA of the suspect commit to revert.
+      - name: incident_id
+        type: string
+        description: >
+          IID of the incident tracking issue. Used in branch naming and MR
+          cross-references.
+      - name: rca_text
+        type: string
+        description: >
+          Markdown-formatted RCA summary to embed in the merge request
+          description.
+    outputs:
+      - name: branch_name
+        type: string
+        description: >
+          Name of the revert branch created (e.g., revert-abc123-incident-42).
+      - name: merge_request_url
+        type: string
+        format: url
+        description: Web URL of the created merge request.
+      - name: merge_request_iid
+        type: string
+        description: IID of the created merge request.
+    timeout_seconds: 60
+
+  # -- Hotfix suggestion -------------------------------------------------------
+  - name: create_hotfix_suggestion
+    type: prompt
+    description: >
+      Analyzes the suspect commit diff, error logs, and RCA summary to suggest
+      the smallest possible code change that would fix the issue without a full
+      revert. Produces a structured hotfix suggestion with specific file paths,
+      line numbers, proposed changes, and an explanation of why the change
+      resolves the incident.
+    prompt_file: prompts/suggest_hotfix.md
+    inputs:
+      - name: suspect_commit_diff
+        type: string
+        description: >
+          Full diff content of the suspect commit.
+      - name: error_logs
+        type: array
+        description: >
+          Error log entries from the context bundle related to the incident.
+      - name: rca_summary
+        type: string
+        description: >
+          One-paragraph summary of the root cause from the RCA report.
+      - name: commit_message
+        type: string
+        description: >
+          Original commit message of the suspect commit.
+    outputs:
+      - name: hotfix_suggestion
+        type: object
+        description: >
+          Structured hotfix suggestion including files to change, line-level
+          diffs, explanation, risk assessment, and testing recommendations.
+      - name: is_revert_preferred
+        type: boolean
+        description: >
+          Whether a full revert is recommended over the minimal hotfix.
+      - name: explanation
+        type: string
+        description: >
+          Human-readable explanation of the suggested fix and its rationale.
+    timeout_seconds: 60
+
+  # -- CI test runner ----------------------------------------------------------
+  - name: run_tests
+    type: script
+    description: >
+      Triggers a CI pipeline on the specified branch and polls for completion.
+      Returns structured results including pass/fail status, individual job
+      outcomes, failure details, and total pipeline duration. Uses the GitLab
+      Pipelines API with configurable timeout and polling interval.
+    script: scripts/run_tests.py
+    inputs:
+      - name: branch_name
+        type: string
+        description: >
+          The branch to trigger a pipeline on (typically the revert branch).
+    outputs:
+      - name: status
+        type: string
+        enum: [passed, failed, timeout, error]
+        description: >
+          Overall pipeline result.
+      - name: pipeline_url
+        type: string
+        format: url
+        description: Web URL of the pipeline.
+      - name: duration_seconds
+        type: number
+        description: Total pipeline wall-clock duration in seconds.
+      - name: jobs
+        type: array
+        description: >
+          List of job result objects with name, stage, status, duration, and
+          failure reason (if applicable).
+      - name: failed_jobs
+        type: array
+        description: >
+          Subset of jobs that failed, with detailed failure output.
+    timeout_seconds: 900
+
+  # -- Post RCA + fix to issue -------------------------------------------------
+  - name: post_rca_to_issue
+    type: gitlab_api
+    description: >
+      Posts the combined RCA report and remediation plan as a comment on the
+      incident tracking issue. Includes the fix strategy, merge request link,
+      test results, and next steps for the on-call engineer.
+    api: issue_notes
+    action: create
+    parameters:
+      issue_iid: "{{ incident_issue_id }}"
+      body: "{{ remediation_comment }}"
+
+# -----------------------------------------------------------------------------
+# Context
+# -----------------------------------------------------------------------------
+# Static and semi-static data sources loaded before the workflow executes.
+# These give the agent domain knowledge for informed fix decisions.
+
+context:
+  # -- Project test configuration ----------------------------------------------
+  - name: project_tests
+    type: knowledge_base
+    description: >
+      Information about the project's test suite structure, critical test
+      paths, and minimum coverage requirements. Used to evaluate whether CI
+      pipeline results adequately validate a revert or hotfix.
+    source: .gitlab/project-tests.yml
+    refresh_interval: 3600
+    schema:
+      test_suites:
+        description: >
+          Dictionary of test suites keyed by name (unit, integration, e2e),
+          each with run_command, timeout, critical flag, and path patterns.
+      minimum_coverage:
+        description: >
+          Minimum code coverage percentage required for a merge request to
+          be considered safe to merge.
+      critical_test_paths:
+        description: >
+          File path patterns for tests that must pass before any production
+          deployment. Failures in these tests block auto-merge.
+
+  # -- Deployment process ------------------------------------------------------
+  - name: deployment_process
+    type: knowledge_base
+    description: >
+      Documentation of the project's deployment pipeline, rollout strategy,
+      and rollback procedures. Informs the rollout plan included in revert
+      merge request descriptions.
+    source: .gitlab/deployment-process.yml
+    refresh_interval: 3600
+    schema:
+      environments:
+        description: >
+          Ordered list of deployment environments (staging, canary, production)
+          with promotion criteria and rollback triggers.
+      rollout_strategy:
+        description: >
+          Default rollout strategy (e.g., canary, blue-green, rolling) and
+          percentage increments.
+      rollback_procedure:
+        description: >
+          Steps for manual rollback if the automated revert fails or
+          introduces new issues.
+
+# -----------------------------------------------------------------------------
+# Workflow
+# -----------------------------------------------------------------------------
+# Ordered steps executed when the rca_completed event is received. The
+# workflow determines the appropriate fix strategy based on RCA confidence,
+# creates the fix artifact, validates it via CI, and notifies the team.
+
+workflow:
+  # Step 1: Receive RCA and extract working variables
+  - step: receive_rca
+    description: >
+      Extract the RCA report, top suspect, and context bundle from the trigger
+      event payload and set up working variables for the fix pipeline.
+    actions:
+      - action: set_variable
+        name: incident_issue_id
+        value: "{{ trigger.payload.incident_issue_id }}"
+      - action: set_variable
+        name: incident_issue_url
+        value: "{{ trigger.payload.incident_issue_url }}"
+      - action: set_variable
+        name: severity
+        value: "{{ trigger.payload.severity }}"
+      - action: set_variable
+        name: service
+        value: "{{ trigger.payload.service }}"
+      - action: set_variable
+        name: rca_report
+        value: "{{ trigger.payload.rca_report }}"
+      - action: set_variable
+        name: top_suspect
+        value: "{{ trigger.payload.top_suspect }}"
+      - action: set_variable
+        name: context_bundle
+        value: "{{ trigger.payload.context_bundle }}"
+      - action: set_variable
+        name: confidence
+        value: "{{ trigger.payload.top_suspect.confidence | default(0) }}"
+    on_failure: abort
+    timeout_seconds: 5
+
+  # Step 2: Determine fix strategy based on confidence level
+  - step: determine_fix_strategy
+    description: >
+      Select the remediation strategy based on the RCA confidence score.
+      High confidence (>80%) triggers an automatic revert. Medium confidence
+      (60-80%) creates a revert flagged for human review. Low confidence
+      (<60%) produces investigation steps only -- no automated code changes.
+    actions:
+      - action: set_variable
+        name: fix_strategy
+        value: >
+          {% if confidence | float > 0.80 %}
+          auto_revert
+          {% elif confidence | float >= 0.60 %}
+          revert_with_review
+          {% else %}
+          investigation_only
+          {% endif %}
+      - action: log
+        level: info
+        message: >
+          Fix strategy determined: {{ fix_strategy }}
+          (confidence={{ confidence }}, severity={{ severity }},
+          service={{ service }})
+    on_failure: abort
+    timeout_seconds: 5
+
+  # Step 3: Update issue with fix strategy
+  - step: update_issue_strategy
+    description: >
+      Post a comment on the incident issue announcing the chosen fix strategy
+      and the reasoning behind it.
+    actions:
+      - action: gitlab_api
+        api: issue_notes
+        method: create
+        parameters:
+          issue_iid: "{{ incident_issue_id }}"
+          body: |
+            ## Remediation Strategy Selected
+
+            | Parameter | Value |
+            |-----------|-------|
+            | **Strategy** | {{ fix_strategy }} |
+            | **Confidence** | {{ (confidence | float * 100) | round(1) }}% |
+            | **Suspect Commit** | `{{ top_suspect.sha[:8] | default('unknown') }}` |
+            | **Service** | {{ service }} |
+
+            {% if fix_strategy == 'auto_revert' %}
+            Confidence is above 80%. Creating automatic revert merge request and triggering CI validation.
+            {% elif fix_strategy == 'revert_with_review' %}
+            Confidence is between 60-80%. Creating revert merge request flagged for engineer review before merge.
+            {% else %}
+            Confidence is below 60%. Providing investigation steps only. No automated code changes will be made.
+            {% endif %}
+
+            ---
+            _Fix Proposer agent v1.0.0_
+    on_failure: continue
+    timeout_seconds: 10
+
+  # Step 4: Create revert branch and MR (skip for investigation_only)
+  - step: create_revert
+    description: >
+      Create a revert branch and merge request for the suspect commit. This
+      step is skipped when the fix strategy is investigation_only.
+    condition: "{{ fix_strategy in ['auto_revert', 'revert_with_review'] }}"
+    on_false:
+      - action: log
+        message: >
+          Skipping revert creation: fix_strategy={{ fix_strategy }}
+      - action: set_variable
+        name: revert_result
+        value: null
+    actions:
+      - tool: create_revert_mr
+        inputs:
+          commit_sha: "{{ top_suspect.sha }}"
+          incident_id: "{{ incident_issue_id }}"
+          rca_text: "{{ rca_report }}"
+        store_as: revert_result
+    on_failure: continue
+    timeout_seconds: 60
+
+  # Step 5: Generate hotfix suggestion
+  - step: suggest_hotfix
+    description: >
+      Use the LLM to analyze the suspect commit and suggest a minimal hotfix
+      as an alternative to a full revert. This runs regardless of the fix
+      strategy to provide the on-call engineer with options.
+    actions:
+      - tool: create_hotfix_suggestion
+        inputs:
+          suspect_commit_diff: "{{ top_suspect.diff | default('') }}"
+          error_logs: "{{ context_bundle.job_logs | default([]) }}"
+          rca_summary: "{{ top_suspect.summary | default('') }}"
+          commit_message: "{{ top_suspect.title | default('') }}"
+        store_as: hotfix_result
+    on_failure: continue
+    timeout_seconds: 60
+
+  # Step 6: Trigger CI tests on the revert branch
+  - step: run_ci_tests
+    description: >
+      Trigger a CI pipeline on the revert branch and wait for completion.
+      This step is skipped if no revert branch was created.
+    condition: "{{ revert_result is not none and revert_result.branch_name is defined }}"
+    on_false:
+      - action: log
+        message: >
+          Skipping CI tests: no revert branch available.
+      - action: set_variable
+        name: test_result
+        value: null
+    actions:
+      - tool: run_tests
+        inputs:
+          branch_name: "{{ revert_result.branch_name }}"
+        store_as: test_result
+    on_failure: continue
+    timeout_seconds: 900
+
+  # Step 7: Build the remediation comment
+  - step: build_remediation_comment
+    description: >
+      Assemble the full remediation comment combining RCA summary, fix
+      strategy, merge request link, test results, hotfix suggestion, and
+      next steps for the on-call engineer.
+    actions:
+      - action: set_variable
+        name: remediation_comment
+        value: |
+          ## Remediation Plan
+
+          ### Fix Strategy: {{ fix_strategy | replace('_', ' ') | title }}
+
+          | Parameter | Value |
+          |-----------|-------|
+          | **Suspect Commit** | `{{ top_suspect.sha[:8] | default('unknown') }}` -- {{ top_suspect.title | default('N/A') }} |
+          | **Confidence** | {{ (confidence | float * 100) | round(1) }}% |
+          | **Author** | {{ top_suspect.author | default('unknown') }} |
+
+          ### Root Cause Summary
+          {{ top_suspect.summary | default('See full RCA report above.') }}
+
+          {% if revert_result is not none and revert_result.merge_request_url is defined %}
+          ### Revert Merge Request
+          {{ revert_result.merge_request_url }}
+
+          {% if fix_strategy == 'revert_with_review' %}
+          > **Review Required**: Confidence is between 60-80%. An engineer must review and approve this MR before merging.
+          {% elif fix_strategy == 'auto_revert' %}
+          > **Auto-Revert**: Confidence exceeds 80%. This MR is ready to merge pending CI validation.
+          {% endif %}
+          {% endif %}
+
+          {% if test_result is not none %}
+          ### CI Validation Results
+          | Parameter | Value |
+          |-----------|-------|
+          | **Status** | {{ test_result.status }} |
+          | **Duration** | {{ test_result.duration_seconds | default(0) }}s |
+          | **Pipeline** | {{ test_result.pipeline_url | default('N/A') }} |
+
+          {% if test_result.failed_jobs is defined and test_result.failed_jobs | length > 0 %}
+          **Failed Jobs:**
+          {% for job in test_result.failed_jobs %}
+          - `{{ job.name }}` (stage: {{ job.stage }}): {{ job.failure_reason | default('unknown') }}
+          {% endfor %}
+          {% endif %}
+          {% endif %}
+
+          {% if hotfix_result is not none and hotfix_result.hotfix_suggestion is defined %}
+          ### Alternative: Minimal Hotfix
+          {{ hotfix_result.explanation | default('') }}
+
+          {% if hotfix_result.is_revert_preferred %}
+          > **Recommendation**: A full revert is preferred over a targeted hotfix for this change.
+          {% endif %}
+          {% endif %}
+
+          ### Next Steps
+          {% if fix_strategy == 'auto_revert' and test_result is not none and test_result.status == 'passed' %}
+          1. Review the revert MR linked above.
+          2. Merge the revert to restore service stability.
+          3. Investigate the root cause for a proper long-term fix.
+          {% elif fix_strategy == 'revert_with_review' %}
+          1. **Review the revert MR** linked above -- engineer approval is required.
+          2. Verify CI results and merge if appropriate.
+          3. Investigate the root cause for a proper long-term fix.
+          {% else %}
+          1. Review the RCA report above and the hotfix suggestion.
+          2. Investigate the suspect commit `{{ top_suspect.sha[:8] | default('unknown') }}` manually.
+          3. Consider the suggested hotfix or prepare a targeted fix.
+          4. Monitor service metrics after any remediation.
+          {% endif %}
+
+          ---
+          _Fix Proposer agent v1.0.0 | Incident #{{ incident_issue_id }}_
+    on_failure: abort
+    timeout_seconds: 5
+
+  # Step 8: Post remediation plan to the incident issue
+  - step: post_remediation
+    description: >
+      Post the assembled remediation comment to the incident tracking issue.
+    actions:
+      - tool: post_rca_to_issue
+        inputs:
+          incident_issue_id: "{{ incident_issue_id }}"
+          remediation_comment: "{{ remediation_comment }}"
+    on_failure: abort
+    timeout_seconds: 15
+
+  # Step 9: Notify the on-call engineer
+  - step: notify_engineer
+    description: >
+      Send a notification to the on-call engineer with the fix strategy,
+      merge request link (if applicable), and a summary of next steps.
+    actions:
+      - action: notify
+        type: slack
+        channel_env: SLACK_INCIDENT_CHANNEL
+        message: >
+          *Fix proposed for incident #{{ incident_issue_id }}* ({{ service }})
+
+          Strategy: *{{ fix_strategy | replace('_', ' ') | title }}*
+          Confidence: {{ (confidence | float * 100) | round(1) }}%
+          Suspect: `{{ top_suspect.sha[:8] | default('unknown') }}`
+          {% if revert_result is not none and revert_result.merge_request_url is defined %}
+          MR: {{ revert_result.merge_request_url }}
+          {% endif %}
+          {% if test_result is not none %}
+          CI: {{ test_result.status | default('N/A') }}
+          {% endif %}
+
+          Issue: {{ incident_issue_url }}
+      - action: notify
+        type: email
+        recipients_from: on_call_schedule
+        subject: >
+          [{{ severity | upper }}] Fix proposed for {{ service }} incident #{{ incident_issue_id }}
+        body: "{{ remediation_comment }}"
+    on_failure: continue
+    timeout_seconds: 15
+
+  # Step 10: Log completion
+  - step: log_completion
+    description: >
+      Record that fix proposal finished successfully and all notifications
+      have been sent.
+    actions:
+      - action: log
+        level: info
+        message: >
+          Fix proposal complete for incident {{ incident_issue_id }}
+          (service={{ service }}, strategy={{ fix_strategy }},
+          confidence={{ confidence }}).
+          {% if revert_result is not none %}
+          MR: {{ revert_result.merge_request_url | default('N/A') }}.
+          {% endif %}
+          {% if test_result is not none %}
+          CI: {{ test_result.status | default('N/A') }}.
+          {% endif %}
+
+# -----------------------------------------------------------------------------
+# Settings
+# -----------------------------------------------------------------------------
+settings:
+  # Maximum time the entire workflow may run before being killed.
+  max_execution_time_seconds: 1200
+
+  # Retry policy for transient failures (network errors, API rate limits).
+  retry:
+    max_attempts: 3
+    backoff_seconds: 2
+    backoff_multiplier: 2
+    retryable_errors:
+      - timeout
+      - rate_limit
+      - server_error
+
+  # Logging verbosity.
+  log_level: info
+
+  # Notifications on failure.
+  notifications:
+    on_failure:
+      - type: slack
+        channel_env: SLACK_AGENT_ERRORS_CHANNEL
+        message: >
+          Fix Proposer failed for incident {{ incident_issue_id }}
+          (service={{ service }}): {{ error.message }}

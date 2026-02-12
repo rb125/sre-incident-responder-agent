@@ -1,0 +1,67 @@
+{
+  "alert": {
+    "name": "HighAPILatencyAndErrorRate",
+    "severity": "critical",
+    "service": "api-gateway",
+    "environment": "production",
+    "region": "us-east-1",
+    "timestamp": "2026-02-13T14:23:45Z",
+    "status": "firing",
+    "annotations": {
+      "summary": "API gateway experiencing critical latency spike and elevated error rate",
+      "description": "API response latency has increased from 198ms (p95 baseline) to 5234ms (p95 current), representing a 25x increase. Error rate has risen to 45%, well above the 1% threshold."
+    },
+    "labels": {
+      "alertname": "HighAPILatencyAndErrorRate",
+      "cluster": "prod-us-east-1",
+      "namespace": "api",
+      "pod": "api-gateway-7b9f4d6c58-xk2mn",
+      "instance": "10.0.42.17:8080"
+    },
+    "metrics": {
+      "latency_p95_ms": {
+        "baseline": 198,
+        "current": 5234,
+        "threshold": 500,
+        "unit": "milliseconds"
+      },
+      "latency_p99_ms": {
+        "baseline": 320,
+        "current": 12450,
+        "unit": "milliseconds"
+      },
+      "error_rate_percent": {
+        "baseline": 0.3,
+        "current": 45.0,
+        "threshold": 5.0,
+        "unit": "percent"
+      },
+      "request_rate_rps": {
+        "baseline": 1250,
+        "current": 870,
+        "unit": "requests_per_second"
+      },
+      "active_connections": {
+        "current": 4893,
+        "max": 5000,
+        "unit": "connections"
+      }
+    },
+    "related_alerts": [
+      {
+        "name": "HighDatabaseConnectionPoolUtilization",
+        "severity": "warning",
+        "timestamp": "2026-02-13T14:22:30Z",
+        "message": "Database connection pool utilization at 97% (threshold: 80%)"
+      },
+      {
+        "name": "HighDatabaseQueryDuration",
+        "severity": "warning",
+        "timestamp": "2026-02-13T14:23:00Z",
+        "message": "Average database query duration is 4800ms (threshold: 200ms)"
+      }
+    ],
+    "runbook_url": "https://wiki.internal.example.com/runbooks/api-gateway-latency",
+    "dashboard_url": "https://grafana.internal.example.com/d/api-gateway/overview?orgId=1&from=now-1h&to=now"
+  }
+}

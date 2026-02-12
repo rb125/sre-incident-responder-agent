@@ -1,0 +1,443 @@
+# =============================================================================
+# Alert Orchestrator Agent Configuration
+# =============================================================================
+# Part of: SRE Incident Responder - GitLab Duo Agent Platform
+#
+# This agent is the entry point of the incident response pipeline. It receives
+# alerts from external monitoring systems (Prometheus, Grafana, PagerDuty) via
+# webhook and from GitLab pipeline failure events. It validates incoming alerts
+# to filter out duplicates and false positives, then creates a structured
+# incident tracking issue and triggers the downstream investigation workflow.
+# =============================================================================
+
+name: alert-orchestrator
+version: "1.0.0"
+description: >
+  Receives, validates, and triages production incident alerts from external
+  monitoring systems and GitLab pipeline failures. Creates incident tracking
+  issues and initiates the multi-agent investigation workflow.
+
+# -----------------------------------------------------------------------------
+# Triggers
+# -----------------------------------------------------------------------------
+# The agent activates on two trigger types:
+#   1. Inbound webhooks from external alerting tools
+#   2. GitLab pipeline failure events matching specific criteria
+
+triggers:
+  # -- External alert webhook ------------------------------------------------
+  # Accepts POST requests from Prometheus Alertmanager, Grafana, PagerDuty,
+  # Datadog, or any system capable of sending JSON payloads.
+  - type: webhook
+    endpoint: /incident-alert
+    method: POST
+    description: >
+      Ingests alerts from external monitoring systems. The payload must include
+      at minimum the severity level and affected service name.
+    authentication:
+      type: shared_secret
+      secret_env: ALERT_WEBHOOK_SECRET
+    payload_schema:
+      required_fields:
+        - name: severity
+          type: string
+          enum: [critical, high]
+          description: >
+            Incident severity level. Only critical and high severity alerts
+            are processed to avoid noise from informational or warning-level
+            events. Critical indicates customer-facing impact; high indicates
+            degraded performance or imminent risk.
+        - name: service
+          type: string
+          description: >
+            The name of the affected service or component (e.g.,
+            "payment-api", "user-auth", "search-indexer"). Must match a
+            known service identifier in the project's service catalog.
+      optional_fields:
+        - name: message
+          type: string
+          description: Human-readable alert summary or error message.
+        - name: timestamp
+          type: string
+          format: iso8601
+          description: >
+            Time the alert was generated. Defaults to receipt time if omitted.
+        - name: source
+          type: string
+          description: >
+            Originating monitoring system (e.g., "prometheus", "grafana",
+            "pagerduty", "datadog").
+        - name: metrics
+          type: object
+          description: >
+            Key performance indicators at alert time. Example keys include
+            error_rate, latency_p99, cpu_usage, memory_usage, request_count.
+        - name: runbook_url
+          type: string
+          format: url
+          description: Link to the relevant runbook for the affected service.
+        - name: alert_id
+          type: string
+          description: >
+            Unique identifier from the source system, used for deduplication.
+    rate_limit:
+      max_requests: 30
+      window_seconds: 60
+      burst: 5
+
+  # -- Pipeline failure event ------------------------------------------------
+  # Listens for GitLab CI/CD pipeline failure events on stages that affect
+  # production stability.
+  - type: pipeline_failure
+    description: >
+      Monitors GitLab CI/CD pipelines for failures in deployment and
+      production-critical stages. Only triggers on branches that deploy
+      to staging or production environments.
+    conditions:
+      stages:
+        - deploy
+        - production
+        - deploy-staging
+        - deploy-production
+        - release
+      branches:
+        - main
+        - master
+        - "release/*"
+        - "hotfix/*"
+      failure_types:
+        - script_failure
+        - stuck_or_timeout_failure
+    auto_severity: high
+    escalate_to_critical_after_minutes: 10
+
+# -----------------------------------------------------------------------------
+# Tools
+# -----------------------------------------------------------------------------
+# Each tool is a discrete capability the agent can invoke during execution.
+# Tools are implemented as prompt-backed actions or GitLab API calls.
+
+tools:
+  # -- Alert validation ------------------------------------------------------
+  - name: validate_alert
+    type: prompt
+    description: >
+      Evaluates the incoming alert against historical patterns, active
+      incidents, and severity thresholds to determine if it represents a
+      genuine, actionable incident. Filters duplicates, transient spikes,
+      and known false-positive signatures.
+    prompt_file: prompts/validate_alert.md
+    inputs:
+      - name: alert_payload
+        type: object
+        description: The raw alert data received from the trigger.
+      - name: recent_incidents
+        type: array
+        description: >
+          List of incidents created in the last 24 hours for deduplication.
+      - name: alert_patterns
+        type: object
+        description: >
+          Historical alert pattern data including known false-positive
+          signatures and transient spike profiles.
+    outputs:
+      - name: is_valid
+        type: boolean
+        description: Whether the alert represents a genuine incident.
+      - name: confidence
+        type: number
+        description: Confidence score from 0.0 to 1.0 for the validation.
+      - name: reason
+        type: string
+        description: Explanation of the validation decision.
+      - name: effective_severity
+        type: string
+        enum: [critical, high]
+        description: >
+          Final severity after applying escalation or de-escalation rules.
+      - name: duplicate_of
+        type: string
+        nullable: true
+        description: >
+          Issue ID of existing incident if this is a duplicate; null otherwise.
+      - name: metadata
+        type: object
+        description: >
+          Enriched metadata extracted during validation (affected components,
+          error signatures, estimated blast radius).
+
+  # -- Incident issue creation -----------------------------------------------
+  - name: create_incident_issue
+    type: gitlab_api
+    description: >
+      Creates a GitLab issue to track the incident through its lifecycle.
+      Applies standard labels, assigns the on-call responder, and populates
+      the issue body with structured metadata from the validated alert.
+    api: issues
+    action: create
+    parameters:
+      title_template: "[{{ severity | upper }}] {{ service }} - {{ message | truncate(80) }}"
+      labels:
+        - "incident:active"
+        - "severity:{{ severity }}"
+        - "service:{{ service }}"
+        - "agent:alert-orchestrator"
+      confidential: false
+      assignee_from: on_call_schedule
+      description_template: |
+        ## Incident Report
+
+        | Field | Value |
+        |-------|-------|
+        | **Severity** | {{ severity | upper }} |
+        | **Service** | {{ service }} |
+        | **Detected at** | {{ timestamp }} |
+        | **Source** | {{ source | default("unknown") }} |
+        | **Alert ID** | {{ alert_id | default("N/A") }} |
+
+        ### Alert Message
+        {{ message | default("No message provided.") }}
+
+        ### Metrics at Alert Time
+        {% if metrics %}
+        ```json
+        {{ metrics | tojson(indent=2) }}
+        ```
+        {% else %}
+        _No metrics data provided._
+        {% endif %}
+
+        ### Runbook
+        {{ runbook_url | default("No runbook linked.") }}
+
+        ---
+        _This incident was created automatically by the Alert Orchestrator agent.
+        Investigation will begin shortly._
+
+        /label ~"incident:active" ~"severity:{{ severity }}"
+
+  # -- Investigation trigger -------------------------------------------------
+  - name: trigger_investigation
+    type: custom_event
+    description: >
+      Emits the investigation_started event that activates the Context
+      Collector agent. Passes all validated incident metadata so downstream
+      agents have full context without re-querying the alert source.
+    event_name: investigation_started
+    payload:
+      incident_issue_id: "{{ issue.iid }}"
+      incident_issue_url: "{{ issue.web_url }}"
+      severity: "{{ severity }}"
+      service: "{{ service }}"
+      message: "{{ message }}"
+      timestamp: "{{ timestamp }}"
+      source: "{{ source }}"
+      metrics: "{{ metrics }}"
+      alert_id: "{{ alert_id }}"
+      validation_confidence: "{{ validation.confidence }}"
+
+  # -- Recent incident lookup ------------------------------------------------
+  - name: fetch_recent_incidents
+    type: gitlab_api
+    description: >
+      Retrieves recently created incident issues for deduplication checks
+      and pattern analysis. Returns incidents from the last 24 hours with
+      their labels, state, and creation metadata.
+    api: issues
+    action: list
+    parameters:
+      labels: "incident:active,incident:investigating,incident:resolved"
+      created_after: "{{ now | dateadd(-24, 'hours') | isoformat }}"
+      state: all
+      per_page: 50
+      order_by: created_at
+      sort: desc
+
+# -----------------------------------------------------------------------------
+# Context
+# -----------------------------------------------------------------------------
+# Contextual data sources the agent loads before executing its workflow.
+# These provide historical intelligence for smarter validation decisions.
+
+context:
+  # -- Recent incidents ------------------------------------------------------
+  - name: recent_incidents
+    type: gitlab_issues
+    description: >
+      Loads all incident issues from the past 24 hours to support duplicate
+      detection and trend analysis. Includes issue title, labels, creation
+      time, and current state.
+    query:
+      labels: "incident:active,incident:investigating,incident:resolved"
+      created_after: "24h"
+      state: all
+    refresh_interval: 300
+    max_items: 100
+
+  # -- Alert patterns --------------------------------------------------------
+  - name: alert_patterns
+    type: knowledge_base
+    description: >
+      A curated knowledge base of known alert patterns, including documented
+      false-positive signatures, transient spike profiles, and service-specific
+      thresholds. Updated by SRE team as new patterns are identified.
+    source: .gitlab/alert-patterns.yml
+    refresh_interval: 3600
+    schema:
+      false_positives:
+        description: >
+          Patterns that are known to produce alerts but do not indicate real
+          incidents (e.g., scheduled maintenance windows, expected batch job
+          spikes, canary deployment noise).
+      transient_spikes:
+        description: >
+          Error rate or latency spike signatures that self-resolve within a
+          defined window and do not require incident response.
+      severity_thresholds:
+        description: >
+          Per-service thresholds that define when metrics cross from warning
+          into high or critical severity territory.
+
+# -----------------------------------------------------------------------------
+# Workflow
+# -----------------------------------------------------------------------------
+# The ordered sequence of steps the agent executes when a trigger fires.
+# Each step references a tool and includes conditional logic for branching.
+
+workflow:
+  # Step 1: Load context for informed decision-making
+  - step: load_context
+    description: >
+      Fetch recent incidents and alert pattern data before evaluating the
+      incoming alert. This enables duplicate detection and false-positive
+      filtering with current information.
+    actions:
+      - tool: fetch_recent_incidents
+        store_as: recent_incidents
+    on_failure: continue
+    timeout_seconds: 10
+
+  # Step 2: Validate the alert
+  - step: validate_alert
+    description: >
+      Run the incoming alert through the LLM-backed validation prompt.
+      Checks for duplicates against recent_incidents, matches against known
+      false-positive patterns, and verifies severity thresholds.
+    actions:
+      - tool: validate_alert
+        inputs:
+          alert_payload: "{{ trigger.payload }}"
+          recent_incidents: "{{ recent_incidents }}"
+          alert_patterns: "{{ context.alert_patterns }}"
+        store_as: validation
+    on_failure: abort
+    timeout_seconds: 30
+
+  # Step 3: Gate on validation result
+  - step: check_validation
+    description: >
+      Evaluate the validation result. If the alert is not genuine, log the
+      reason and stop. If it is a duplicate, add a comment to the existing
+      incident and stop. Otherwise, proceed to incident creation.
+    condition: "{{ validation.is_valid == true }}"
+    on_false:
+      - action: log
+        message: >
+          Alert rejected: {{ validation.reason }}
+          (confidence: {{ validation.confidence }},
+          duplicate_of: {{ validation.duplicate_of | default('none') }})
+      - action: stop
+    on_true: continue
+
+  # Step 4: Create the incident tracking issue
+  - step: create_incident
+    description: >
+      Create a GitLab issue to serve as the central tracking artifact for
+      this incident. The issue aggregates all findings from downstream agents
+      and serves as the communication hub for human responders.
+    actions:
+      - tool: create_incident_issue
+        inputs:
+          severity: "{{ validation.effective_severity }}"
+          service: "{{ trigger.payload.service }}"
+          message: "{{ trigger.payload.message | default('Incident detected') }}"
+          timestamp: "{{ trigger.payload.timestamp | default(now | isoformat) }}"
+          source: "{{ trigger.payload.source | default('unknown') }}"
+          metrics: "{{ trigger.payload.metrics | default({}) }}"
+          alert_id: "{{ trigger.payload.alert_id | default('') }}"
+          runbook_url: "{{ trigger.payload.runbook_url | default('') }}"
+        store_as: issue
+    on_failure: abort
+    timeout_seconds: 15
+
+  # Step 5: Trigger the investigation pipeline
+  - step: start_investigation
+    description: >
+      Emit the investigation_started event to activate the Context Collector
+      agent. This hands off the incident to the next stage of the autonomous
+      response pipeline.
+    actions:
+      - tool: trigger_investigation
+        inputs:
+          issue: "{{ issue }}"
+          severity: "{{ validation.effective_severity }}"
+          service: "{{ trigger.payload.service }}"
+          message: "{{ trigger.payload.message | default('Incident detected') }}"
+          timestamp: "{{ trigger.payload.timestamp | default(now | isoformat) }}"
+          source: "{{ trigger.payload.source | default('unknown') }}"
+          metrics: "{{ trigger.payload.metrics | default({}) }}"
+          alert_id: "{{ trigger.payload.alert_id | default('') }}"
+          validation: "{{ validation }}"
+    on_failure: abort
+    timeout_seconds: 10
+
+  # Step 6: Confirm completion
+  - step: log_completion
+    description: >
+      Record that the alert orchestrator has finished processing this alert
+      and the investigation pipeline is now active.
+    actions:
+      - action: log
+        level: info
+        message: >
+          Incident created: {{ issue.web_url }}
+          (severity={{ validation.effective_severity }},
+          service={{ trigger.payload.service }},
+          confidence={{ validation.confidence }}).
+          Investigation pipeline started.
+
+# -----------------------------------------------------------------------------
+# Settings
+# -----------------------------------------------------------------------------
+settings:
+  # Maximum time the entire workflow may run before being killed.
+  max_execution_time_seconds: 120
+
+  # Retry policy for transient failures (network errors, API rate limits).
+  retry:
+    max_attempts: 3
+    backoff_seconds: 2
+    backoff_multiplier: 2
+    retryable_errors:
+      - timeout
+      - rate_limit
+      - server_error
+
+  # Logging verbosity. Use "debug" in development for full prompt traces.
+  log_level: info
+
+  # Notifications sent when the agent completes or fails.
+  notifications:
+    on_incident_created:
+      - type: slack
+        channel_env: SLACK_INCIDENT_CHANNEL
+        message: >
+          :rotating_light: *New {{ severity | upper }} incident* in
+          `{{ service }}`: {{ issue.web_url }}
+      - type: email
+        recipients_from: on_call_schedule
+    on_failure:
+      - type: slack
+        channel_env: SLACK_AGENT_ERRORS_CHANNEL
+        message: >
+          Alert Orchestrator failed to process alert: {{ error.message }}

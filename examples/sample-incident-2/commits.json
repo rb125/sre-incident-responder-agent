@@ -1,0 +1,80 @@
+[
+  {
+    "sha": "a1b2c3d4e5f6",
+    "message": "Refactor session management",
+    "author": {
+      "name": "Morgan Blake",
+      "email": "m.blake@example.com"
+    },
+    "timestamp": "2026-02-13T09:05:00Z",
+    "files_changed": [
+      {
+        "filename": "src/controllers/AuthController.js",
+        "status": "modified",
+        "additions": 22,
+        "deletions": 15,
+        "patch": "@@ -31,20 +31,27 @@ class AuthController {\n \n   async login(req, res) {\n     try {\n       const { email, password } = req.body;\n-      const user = await this.authService.authenticate(email, password);\n-\n-      if (!user) {\n+      const authResult = await this.authService.authenticate(email, password);\n+\n+      if (!authResult) {\n         return res.status(401).json({ error: 'Invalid credentials' });\n       }\n \n-      const session = await this.sessionManager.createSession(user);\n-      const token = this.tokenService.generateToken({\n-        userId: user.id,\n-        sessionId: session.id,\n-        role: user.role\n-      });\n+      // Refactored: session creation now handles token generation internally\n+      const session = await this.sessionManager.createSession(authResult);\n+      const token = this.tokenService.generateToken(session.toTokenPayload());\n \n-      res.json({ token, user: { id: user.id, email: user.email, role: user.role } });\n+      res.json({\n+        token,\n+        user: {\n+          id: session.user.id,\n+          email: session.user.email,\n+          role: session.user.role\n+        }\n+      });\n     } catch (error) {\n       this.logger.error('Login failed', { error: error.message, stack: error.stack });\n       res.status(500).json({ error: 'Internal server error' });\n     }\n   }"
+      },
+      {
+        "filename": "src/services/SessionManager.js",
+        "status": "modified",
+        "additions": 45,
+        "deletions": 28,
+        "patch": "@@ -8,37 +8,54 @@ class SessionManager {\n     this.sessionStore = sessionStore;\n   }\n \n-  async createSession(user) {\n-    const sessionId = crypto.randomUUID();\n-    const session = {\n-      id: sessionId,\n-      userId: user.id,\n-      email: user.email,\n-      role: user.role,\n-      createdAt: new Date().toISOString(),\n-      expiresAt: new Date(Date.now() + this.SESSION_TTL).toISOString()\n-    };\n-\n-    await this.sessionStore.set(sessionId, JSON.stringify(session), 'EX', this.SESSION_TTL / 1000);\n-    return session;\n+  async createSession(authResult) {\n+    const sessionId = crypto.randomUUID();\n+    const session = new Session({\n+      id: sessionId,\n+      user: authResult.user,\n+      permissions: authResult.permissions,\n+      createdAt: new Date().toISOString(),\n+      expiresAt: new Date(Date.now() + this.SESSION_TTL).toISOString()\n+    });\n+\n+    await this.sessionStore.set(sessionId, JSON.stringify(session), 'EX', this.SESSION_TTL / 1000);\n+    return session;\n   }\n \n-  async getSession(sessionId) {\n-    const data = await this.sessionStore.get(sessionId);\n-    if (!data) return null;\n-\n-    const session = JSON.parse(data);\n-    if (new Date(session.expiresAt) < new Date()) {\n-      await this.destroySession(sessionId);\n-      return null;\n-    }\n-    return session;\n+  async getSession(sessionId) {\n+    const data = await this.sessionStore.get(sessionId);\n+    if (!data) return null;\n+\n+    const parsed = JSON.parse(data);\n+    const session = new Session(parsed);\n+\n+    if (session.isExpired()) {\n+      await this.destroySession(sessionId);\n+      return null;\n+    }\n+    return session;\n   }\n \n   async destroySession(sessionId) {\n     await this.sessionStore.del(sessionId);\n   }\n }\n \n+class Session {\n+  constructor({ id, user, permissions, createdAt, expiresAt }) {\n+    this.id = id;\n+    this.user = user;  // Can be null if authResult.user is undefined\n+    this.permissions = permissions || [];\n+    this.createdAt = createdAt;\n+    this.expiresAt = expiresAt;\n+  }\n+\n+  isExpired() {\n+    return new Date(this.expiresAt) < new Date();\n+  }\n+\n+  toTokenPayload() {\n+    return {\n+      userId: this.user.id,       // TypeError if this.user is null\n+      sessionId: this.id,\n+      role: this.user.role,        // TypeError if this.user is null\n+      permissions: this.permissions\n+    };\n+  }\n+}\n+\n module.exports = SessionManager;"
+      }
+    ],
+    "ci_status": "passed",
+    "review_status": "approved",
+    "jira_ticket": "AUTH-2341",
+    "notes": "CI tests passed because the test suite mocks authService.authenticate() to always return a full user object, never testing the case where authResult.user is undefined"
+  },
+  {
+    "sha": "b2c3d4e5f6a7",
+    "message": "Add rate limiting to API",
+    "author": {
+      "name": "Casey Nguyen",
+      "email": "c.nguyen@example.com"
+    },
+    "timestamp": "2026-02-13T08:30:00Z",
+    "files_changed": [
+      {
+        "filename": "src/middleware/RateLimiter.js",
+        "status": "added",
+        "additions": 67,
+        "deletions": 0,
+        "patch": "@@ -0,0 +1,67 @@\n+const rateLimit = require('express-rate-limit');\n+const RedisStore = require('rate-limit-redis');\n+\n+class RateLimiter {\n+  constructor(redisClient) {\n+    this.redisClient = redisClient;\n+  }\n+\n+  createLimiter(options = {}) {\n+    const { windowMs = 60000, max = 100, keyPrefix = 'rl' } = options;\n+    return rateLimit({\n+      store: new RedisStore({\n+        sendCommand: (...args) => this.redisClient.sendCommand(args),\n+        prefix: keyPrefix\n+      }),\n+      windowMs,\n+      max,\n+      standardHeaders: true,\n+      legacyHeaders: false,\n+      message: { error: 'Too many requests, please try again later' }\n+    });\n+  }\n+\n+  loginLimiter() {\n+    return this.createLimiter({\n+      windowMs: 15 * 60 * 1000,\n+      max: 10,\n+      keyPrefix: 'rl:login'\n+    });\n+  }\n+\n+  apiLimiter() {\n+    return this.createLimiter({\n+      windowMs: 60 * 1000,\n+      max: 200,\n+      keyPrefix: 'rl:api'\n+    });\n+  }\n+}\n+\n+module.exports = RateLimiter;"
+      },
+      {
+        "filename": "src/config/middleware.js",
+        "status": "modified",
+        "additions": 8,
+        "deletions": 0,
+        "patch": "@@ -12,6 +12,14 @@ function configureMiddleware(app, services) {\n   app.use(helmet());\n   app.use(cors(corsOptions));\n   app.use(express.json({ limit: '10kb' }));\n+\n+  // Rate limiting\n+  const rateLimiter = new RateLimiter(services.redisClient);\n+  app.use('/api/', rateLimiter.apiLimiter());\n+  app.use('/api/auth/login', rateLimiter.loginLimiter());\n+  app.use('/api/auth/register', rateLimiter.createLimiter({\n+    windowMs: 60 * 60 * 1000, max: 5, keyPrefix: 'rl:register'\n+  }));\n }"
+      }
+    ],
+    "ci_status": "passed",
+    "review_status": "approved",
+    "jira_ticket": "SEC-1102"
+  },
+  {
+    "sha": "c3d4e5f6a7b8",
+    "message": "Update logging format",
+    "author": {
+      "name": "Taylor Kim",
+      "email": "t.kim@example.com"
+    },
+    "timestamp": "2026-02-13T08:00:00Z",
+    "files_changed": [
+      {
+        "filename": "src/utils/Logger.js",
+        "status": "modified",
+        "additions": 15,
+        "deletions": 8,
+        "patch": "@@ -5,14 +5,21 @@ class Logger {\n   constructor(service) {\n     this.service = service;\n     this.logger = winston.createLogger({\n-      format: winston.format.simple(),\n+      format: winston.format.combine(\n+        winston.format.timestamp({ format: 'YYYY-MM-DDTHH:mm:ss.SSSZ' }),\n+        winston.format.errors({ stack: true }),\n+        winston.format.json()\n+      ),\n       defaultMeta: { service },\n       transports: [\n-        new winston.transports.Console(),\n+        new winston.transports.Console({\n+          format: winston.format.combine(\n+            winston.format.colorize(),\n+            winston.format.printf(({ timestamp, level, message, ...meta }) => {\n+              return `${timestamp} [${level}] ${this.service} - ${message} ${Object.keys(meta).length ? JSON.stringify(meta) : ''}`;\n+            })\n+          )\n+        }),\n         new winston.transports.File({ filename: 'logs/error.log', level: 'error' }),\n         new winston.transports.File({ filename: 'logs/combined.log' })\n       ]\n     });\n   }"
+      }
+    ],
+    "ci_status": "passed",
+    "review_status": "approved",
+    "jira_ticket": "OBS-445"
+  }
+]

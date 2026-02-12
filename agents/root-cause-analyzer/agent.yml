@@ -1,0 +1,530 @@
+# =============================================================================
+# Root Cause Analyzer Agent Configuration
+# =============================================================================
+# Part of: SRE Incident Responder - GitLab Duo Agent Platform
+#
+# This agent performs root cause analysis on production incidents by analyzing
+# recent code changes, correlating error patterns with commit diffs, and
+# generating ranked hypotheses about the most likely cause. It is triggered by
+# the Context Collector agent after all relevant project context has been
+# assembled into a structured bundle.
+# =============================================================================
+
+name: root-cause-analyzer
+version: "1.0.0"
+description: >
+  Analyzes incident context to identify the root cause of production incidents.
+  Scores recent commits by risk, correlates error patterns with code changes,
+  generates and ranks hypotheses, and produces a structured Root Cause Analysis
+  report posted to the incident tracking issue.
+
+# -----------------------------------------------------------------------------
+# Triggers
+# -----------------------------------------------------------------------------
+# Activated exclusively by the context_collected event emitted by the Context
+# Collector agent after it has assembled all relevant project data (commits,
+# logs, pipelines, deployments) into a unified context bundle.
+
+triggers:
+  - type: custom_event
+    event_name: context_collected
+    source_agent: context-collector
+    description: >
+      Fired by the Context Collector once all relevant project context has been
+      gathered for the incident under investigation. The event payload carries
+      the full context bundle including commits with diffs, job logs, pipeline
+      history, and deployment records.
+    payload_schema:
+      required_fields:
+        - name: incident_issue_id
+          type: string
+          description: IID of the GitLab issue tracking this incident.
+        - name: incident_issue_url
+          type: string
+          format: url
+          description: Web URL of the incident tracking issue.
+        - name: severity
+          type: string
+          enum: [critical, high]
+          description: Validated severity level of the incident.
+        - name: service
+          type: string
+          description: Name of the affected service or component.
+        - name: context_bundle
+          type: object
+          description: >
+            Structured bundle containing incident metadata, commits with diffs,
+            job logs, pipeline runs, and deployment history.
+      optional_fields:
+        - name: message
+          type: string
+          description: Human-readable alert summary.
+        - name: source
+          type: string
+          description: Originating monitoring system.
+
+# -----------------------------------------------------------------------------
+# Tools
+# -----------------------------------------------------------------------------
+# Discrete capabilities the agent invokes during its workflow. Each tool maps
+# to either a prompt-backed LLM call or a local script execution.
+
+tools:
+  # -- Commit risk scoring ----------------------------------------------------
+  - name: analyze_commit_risk
+    type: script
+    description: >
+      Scores each commit in the context bundle on a 0-100 risk scale based on
+      temporal proximity to the incident, code-error correlation signals, known
+      risky code patterns, and whether the commit touches high-risk file paths.
+      Returns a ranked list of commits with individual factor breakdowns.
+    script: scripts/commit_risk_scorer.py
+    inputs:
+      - name: commits
+        type: array
+        description: >
+          List of commit objects from the context bundle, each containing sha,
+          author, message, created_at, stats, and diff content.
+      - name: error_logs
+        type: array
+        description: >
+          Job log entries and error messages extracted from the context bundle.
+      - name: incident_timestamp
+        type: string
+        format: iso8601
+        description: Time the original alert was generated.
+    outputs:
+      - name: scored_commits
+        type: array
+        description: >
+          Commits sorted by risk score descending. Each entry includes the
+          original commit data plus risk_score, factor_scores, and risk_flags.
+      - name: top_suspect
+        type: object
+        description: >
+          The highest-scoring commit with full risk breakdown.
+    timeout_seconds: 30
+
+  # -- Error-commit correlation -----------------------------------------------
+  - name: correlate_errors_with_code
+    type: script
+    description: >
+      Builds a correlation matrix between error log entries and commit diffs.
+      Matches files referenced in stack traces with files changed in commits,
+      and maps error types (timeout, null reference, connection refused, etc.)
+      to corresponding code patterns in the diffs.
+    script: scripts/error_correlator.py
+    inputs:
+      - name: commits
+        type: array
+        description: >
+          List of commit objects with diff content.
+      - name: error_logs
+        type: array
+        description: >
+          Parsed error log entries with file references, error types, and
+          stack trace information.
+    outputs:
+      - name: correlation_matrix
+        type: array
+        description: >
+          List of commit-error pair correlations, each with a correlation
+          score and list of matching evidence.
+      - name: strongest_correlations
+        type: array
+        description: >
+          Top correlations sorted by score, representing the most likely
+          error-to-code-change links.
+    timeout_seconds: 30
+
+  # -- Hypothesis generation --------------------------------------------------
+  - name: generate_hypothesis
+    type: prompt
+    description: >
+      Uses the LLM to generate structured hypotheses about the incident root
+      cause based on the scored commits, error correlations, and full context
+      bundle. Each hypothesis includes a confidence score, supporting evidence,
+      and a proposed remediation path.
+    prompt_file: prompts/analyze_commits.md
+    inputs:
+      - name: incident
+        type: object
+        description: Incident metadata from the context bundle.
+      - name: scored_commits
+        type: array
+        description: Risk-scored commits from analyze_commit_risk.
+      - name: correlation_matrix
+        type: array
+        description: Error-commit correlations from correlate_errors_with_code.
+      - name: error_logs
+        type: array
+        description: Raw error log entries for pattern extraction.
+    outputs:
+      - name: hypotheses
+        type: array
+        description: >
+          Ranked list of root cause hypotheses, each with confidence,
+          evidence, affected_commit, and proposed_fix fields.
+      - name: analyzed_commits
+        type: array
+        description: >
+          Commits with LLM-augmented analysis including reasoning about
+          why each commit is or is not a likely cause.
+      - name: top_suspect
+        type: object
+        description: The highest-confidence hypothesis.
+    timeout_seconds: 60
+
+  # -- Hypothesis scoring -----------------------------------------------------
+  - name: score_hypothesis
+    type: prompt
+    description: >
+      Re-evaluates and refines the generated hypotheses by cross-referencing
+      them with the error correlation matrix and deployment timeline. Adjusts
+      confidence scores based on the strength of corroborating evidence and
+      eliminates hypotheses that conflict with the timeline.
+    prompt_file: prompts/correlate_errors.md
+    inputs:
+      - name: hypotheses
+        type: array
+        description: Generated hypotheses from generate_hypothesis.
+      - name: correlation_matrix
+        type: array
+        description: Error-commit correlation data.
+      - name: deployments
+        type: array
+        description: Deployment history from the context bundle.
+      - name: pipelines
+        type: array
+        description: Pipeline run history from the context bundle.
+    outputs:
+      - name: scored_hypotheses
+        type: array
+        description: >
+          Hypotheses with refined confidence scores and additional evidence
+          annotations. Sorted by final confidence descending.
+      - name: eliminated_hypotheses
+        type: array
+        description: >
+          Hypotheses that were eliminated due to timeline conflicts or
+          insufficient evidence, with explanations.
+    timeout_seconds: 45
+
+# -----------------------------------------------------------------------------
+# Context
+# -----------------------------------------------------------------------------
+# Static and semi-static data sources loaded before the workflow executes.
+# These give the agent domain knowledge for more accurate analysis.
+
+context:
+  # -- Common error patterns ---------------------------------------------------
+  - name: common_error_patterns
+    type: knowledge_base
+    description: >
+      A curated catalog of common error patterns encountered in production,
+      including stack trace signatures, error message templates, and their
+      typical root causes. Used to accelerate pattern matching during analysis.
+    source: .gitlab/common-error-patterns.yml
+    refresh_interval: 3600
+    schema:
+      patterns:
+        description: >
+          List of error pattern objects, each with name, signature (regex),
+          typical_causes (list of strings), and severity_weight (float).
+      error_type_mapping:
+        description: >
+          Mapping from error type keywords (e.g., "timeout", "null_pointer",
+          "connection_refused") to categories and typical code patterns that
+          produce them.
+
+  # -- Risky change patterns ---------------------------------------------------
+  - name: risky_change_patterns
+    type: knowledge_base
+    description: >
+      Patterns of code changes that historically correlate with production
+      incidents. Includes database migration patterns, authentication flow
+      changes, caching logic modifications, and API contract changes.
+    source: .gitlab/risky-change-patterns.yml
+    refresh_interval: 3600
+    schema:
+      categories:
+        description: >
+          Dictionary keyed by risk category (database, caching, auth, api,
+          infrastructure). Each entry lists file path patterns, code patterns
+          (regex), and a base risk weight.
+      historical_incidents:
+        description: >
+          References to past incidents caused by each pattern type, used to
+          calibrate risk scores.
+
+  # -- Project architecture ----------------------------------------------------
+  - name: project_architecture
+    type: knowledge_base
+    description: >
+      Architectural overview of the project including service boundaries,
+      critical code paths, and component ownership. Helps the agent understand
+      the blast radius of changes and prioritize analysis of critical paths.
+    source: .gitlab/project-architecture.yml
+    refresh_interval: 3600
+    schema:
+      services:
+        description: >
+          Dictionary of services with their source paths, dependencies,
+          owning team, and criticality tier (1 = highest).
+      critical_paths:
+        description: >
+          Ordered sequences of components forming critical request paths.
+          Changes to components on critical paths receive elevated risk scores.
+      file_ownership:
+        description: >
+          Mapping of file path patterns to owning teams and service names.
+
+# -----------------------------------------------------------------------------
+# Workflow
+# -----------------------------------------------------------------------------
+# Ordered steps executed when the context_collected event is received.
+# The workflow progressively narrows down the root cause through scoring,
+# correlation, hypothesis generation, and final RCA report production.
+
+workflow:
+  # Step 1: Receive context and extract incident metadata
+  - step: receive_context
+    description: >
+      Extract the context bundle from the trigger event payload and set up
+      working variables for the analysis pipeline.
+    actions:
+      - action: set_variable
+        name: context_bundle
+        value: "{{ trigger.payload.context_bundle }}"
+      - action: set_variable
+        name: incident
+        value: "{{ context_bundle.incident }}"
+      - action: set_variable
+        name: commits
+        value: "{{ context_bundle.commits }}"
+      - action: set_variable
+        name: error_logs
+        value: "{{ context_bundle.job_logs }}"
+      - action: set_variable
+        name: deployments
+        value: "{{ context_bundle.deployments }}"
+      - action: set_variable
+        name: pipelines
+        value: "{{ context_bundle.pipelines }}"
+      - action: set_variable
+        name: incident_issue_id
+        value: "{{ trigger.payload.incident_issue_id }}"
+    on_failure: abort
+    timeout_seconds: 5
+
+  # Step 2: Extract error patterns from logs
+  - step: extract_error_patterns
+    description: >
+      Parse the collected job logs and error messages to extract structured
+      error patterns including file references, error types, stack traces,
+      and frequency counts. This structured data feeds into both the commit
+      risk scorer and the error correlator.
+    actions:
+      - action: set_variable
+        name: error_patterns
+        value: >
+          {{ error_logs | extract_patterns(
+               patterns=context.common_error_patterns.patterns,
+               type_mapping=context.common_error_patterns.error_type_mapping
+             ) }}
+    on_failure: continue
+    timeout_seconds: 10
+
+  # Step 3: Update issue to indicate analysis has started
+  - step: update_issue_started
+    description: >
+      Post a comment on the incident tracking issue to indicate that
+      root cause analysis is underway.
+    actions:
+      - action: gitlab_api
+        api: issue_notes
+        method: create
+        parameters:
+          issue_iid: "{{ incident_issue_id }}"
+          body: |
+            ## Root Cause Analysis Started
+
+            | Parameter | Value |
+            |-----------|-------|
+            | **Service** | {{ incident.service }} |
+            | **Commits to analyze** | {{ commits | length }} |
+            | **Error log entries** | {{ error_logs | length }} |
+            | **Agent** | root-cause-analyzer v1.0.0 |
+
+            Scoring commits and correlating errors with code changes...
+    on_failure: continue
+    timeout_seconds: 10
+
+  # Step 4: Score each commit by risk
+  - step: score_commits
+    description: >
+      Run the commit risk scoring algorithm against all commits in the
+      context bundle. Each commit receives a 0-100 risk score based on
+      temporal proximity, code-error correlation, known risky patterns,
+      and high-risk file paths.
+    actions:
+      - tool: analyze_commit_risk
+        inputs:
+          commits: "{{ commits }}"
+          error_logs: "{{ error_logs }}"
+          incident_timestamp: "{{ incident.timestamp }}"
+        store_as: risk_scores
+    on_failure: continue
+    timeout_seconds: 30
+
+  # Step 5: Correlate errors with code changes
+  - step: correlate_errors
+    description: >
+      Build a correlation matrix linking error log entries to specific
+      code changes in the commits. Matches stack trace file references
+      with changed files and maps error types to code patterns.
+    actions:
+      - tool: correlate_errors_with_code
+        inputs:
+          commits: "{{ commits }}"
+          error_logs: "{{ error_logs }}"
+        store_as: correlations
+    on_failure: continue
+    timeout_seconds: 30
+
+  # Step 6: Generate root cause hypotheses
+  - step: generate_hypotheses
+    description: >
+      Use the LLM to synthesize the risk scores and error correlations
+      into structured root cause hypotheses. Each hypothesis identifies
+      a suspect commit, explains the causal chain, and proposes a fix.
+    actions:
+      - tool: generate_hypothesis
+        inputs:
+          incident: "{{ incident }}"
+          scored_commits: "{{ risk_scores.scored_commits | default([]) }}"
+          correlation_matrix: "{{ correlations.correlation_matrix | default([]) }}"
+          error_logs: "{{ error_logs }}"
+        store_as: hypotheses_result
+    on_failure: abort
+    timeout_seconds: 60
+
+  # Step 7: Rank hypotheses by confidence
+  - step: rank_hypotheses
+    description: >
+      Re-evaluate and refine the generated hypotheses by cross-referencing
+      with the deployment timeline and pipeline history. Eliminate
+      hypotheses that conflict with the timeline and adjust confidence
+      scores based on corroborating evidence.
+    actions:
+      - tool: score_hypothesis
+        inputs:
+          hypotheses: "{{ hypotheses_result.hypotheses | default([]) }}"
+          correlation_matrix: "{{ correlations.correlation_matrix | default([]) }}"
+          deployments: "{{ deployments }}"
+          pipelines: "{{ pipelines }}"
+        store_as: ranked_result
+    on_failure: continue
+    timeout_seconds: 45
+
+  # Step 8: Generate the RCA report
+  - step: generate_rca_report
+    description: >
+      Produce a natural-language Root Cause Analysis report from the top
+      hypothesis and supporting evidence. The report is structured with
+      summary, timeline, evidence, impact assessment, proposed fix, and
+      confidence level.
+    actions:
+      - action: prompt
+        prompt_file: prompts/generate_rca.md
+        inputs:
+          incident: "{{ incident }}"
+          top_suspect: "{{ ranked_result.scored_hypotheses[0] | default(hypotheses_result.top_suspect | default({})) }}"
+          scored_hypotheses: "{{ ranked_result.scored_hypotheses | default(hypotheses_result.hypotheses | default([])) }}"
+          correlation_matrix: "{{ correlations.correlation_matrix | default([]) }}"
+          deployments: "{{ deployments }}"
+          commits: "{{ commits }}"
+        store_as: rca_report
+    on_failure: abort
+    timeout_seconds: 60
+
+  # Step 9: Post the RCA report to the incident issue
+  - step: post_rca_to_issue
+    description: >
+      Post the generated Root Cause Analysis report as a comment on the
+      incident tracking issue. This makes the analysis available to human
+      responders and creates a permanent record for post-incident review.
+    actions:
+      - action: gitlab_api
+        api: issue_notes
+        method: create
+        parameters:
+          issue_iid: "{{ incident_issue_id }}"
+          body: "{{ rca_report.report }}"
+    on_failure: abort
+    timeout_seconds: 15
+
+  # Step 10: Emit rca_completed event
+  - step: emit_rca_completed
+    description: >
+      Emit the rca_completed event with the full analysis results. This
+      activates the Fix Proposer agent to generate remediation options
+      based on the identified root cause.
+    actions:
+      - action: emit_event
+        event_name: rca_completed
+        payload:
+          incident_issue_id: "{{ incident_issue_id }}"
+          incident_issue_url: "{{ trigger.payload.incident_issue_url }}"
+          severity: "{{ trigger.payload.severity }}"
+          service: "{{ incident.service }}"
+          rca_report: "{{ rca_report.report }}"
+          top_suspect: "{{ ranked_result.scored_hypotheses[0] | default(hypotheses_result.top_suspect | default({})) }}"
+          scored_hypotheses: "{{ ranked_result.scored_hypotheses | default([]) }}"
+          correlation_matrix: "{{ correlations.correlation_matrix | default([]) }}"
+          context_bundle: "{{ context_bundle }}"
+    on_failure: abort
+    timeout_seconds: 10
+
+  # Step 11: Log completion
+  - step: log_completion
+    description: >
+      Record that root cause analysis finished successfully and the
+      rca_completed event has been emitted.
+    actions:
+      - action: log
+        level: info
+        message: >
+          Root cause analysis complete for incident {{ incident_issue_id }}
+          (service={{ incident.service }}). Top suspect: {{ ranked_result.scored_hypotheses[0].affected_commit | default('unknown') }}
+          with confidence {{ ranked_result.scored_hypotheses[0].confidence | default('N/A') }}.
+          Emitted rca_completed event.
+
+# -----------------------------------------------------------------------------
+# Settings
+# -----------------------------------------------------------------------------
+settings:
+  # Maximum time the entire workflow may run before being killed.
+  max_execution_time_seconds: 300
+
+  # Retry policy for transient failures (network errors, API rate limits).
+  retry:
+    max_attempts: 3
+    backoff_seconds: 2
+    backoff_multiplier: 2
+    retryable_errors:
+      - timeout
+      - rate_limit
+      - server_error
+
+  # Logging verbosity.
+  log_level: info
+
+  # Notifications on failure.
+  notifications:
+    on_failure:
+      - type: slack
+        channel_env: SLACK_AGENT_ERRORS_CHANNEL
+        message: >
+          Root Cause Analyzer failed for incident {{ incident_issue_id }}
+          (service={{ incident.service }}): {{ error.message }}

@@ -1,0 +1,89 @@
+2026-02-13T09:15:01.234Z [ERROR] auth-service pod/auth-service-5d8c7f9b64-q3km9 - Login failed
+  TypeError: Cannot read property 'id' of null
+      at Session.toTokenPayload (src/services/SessionManager.js:52:27)
+      at AuthController.login (src/controllers/AuthController.js:45:55)
+      at Layer.handle [as handle_request] (node_modules/express/lib/router/layer.js:95:5)
+      at next (node_modules/express/lib/router/route.js:144:13)
+      at RateLimiter.createLimiter (src/middleware/RateLimiter.js:18:7)
+      at Layer.handle [as handle_request] (node_modules/express/lib/router/layer.js:95:5)
+      at /app/node_modules/express/lib/router/index.js:284:15
+  request_id=req-f1a2b3c4-d5e6-f7a8-b9c0-d1e2f3a4b5c6
+  trace_id=trace-aa11bb22cc33dd44
+
+2026-02-13T09:15:01.567Z [ERROR] auth-service pod/auth-service-5d8c7f9b64-q3km9 - Request failed with status 500
+  method=POST path=/api/auth/login duration=23ms
+  error="TypeError: Cannot read property 'id' of null"
+  user_email=john.doe@example.com
+  request_id=req-f1a2b3c4-d5e6-f7a8-b9c0-d1e2f3a4b5c6
+
+2026-02-13T09:15:02.012Z [ERROR] auth-service pod/auth-service-5d8c7f9b64-q3km9 - Login failed
+  TypeError: Cannot read property 'id' of null
+      at Session.toTokenPayload (src/services/SessionManager.js:52:27)
+      at AuthController.login (src/controllers/AuthController.js:45:55)
+      at Layer.handle [as handle_request] (node_modules/express/lib/router/layer.js:95:5)
+      at next (node_modules/express/lib/router/route.js:144:13)
+      at RateLimiter.createLimiter (src/middleware/RateLimiter.js:18:7)
+      at Layer.handle [as handle_request] (node_modules/express/lib/router/layer.js:95:5)
+      at /app/node_modules/express/lib/router/index.js:284:15
+  request_id=req-a2b3c4d5-e6f7-a8b9-c0d1-e2f3a4b5c6d7
+  trace_id=trace-bb22cc33dd44ee55
+
+2026-02-13T09:15:02.345Z [ERROR] auth-service pod/auth-service-5d8c7f9b64-q3km9 - Request failed with status 500
+  method=POST path=/api/auth/login duration=18ms
+  error="TypeError: Cannot read property 'id' of null"
+  user_email=jane.smith@example.com
+  request_id=req-a2b3c4d5-e6f7-a8b9-c0d1-e2f3a4b5c6d7
+
+2026-02-13T09:15:03.678Z [ERROR] auth-service pod/auth-service-5d8c7f9b64-q3km9 - Login failed
+  TypeError: Cannot read property 'id' of null
+      at Session.toTokenPayload (src/services/SessionManager.js:52:27)
+      at AuthController.login (src/controllers/AuthController.js:45:55)
+      at Layer.handle [as handle_request] (node_modules/express/lib/router/layer.js:95:5)
+  request_id=req-b3c4d5e6-f7a8-b9c0-d1e2-f3a4b5c6d7e8
+  trace_id=trace-cc33dd44ee55ff66
+
+2026-02-13T09:15:03.890Z [ERROR] auth-service pod/auth-service-5d8c7f9b64-q3km9 - Request failed with status 500
+  method=POST path=/api/auth/login duration=15ms
+  error="TypeError: Cannot read property 'id' of null"
+  user_email=admin@example.com
+  request_id=req-b3c4d5e6-f7a8-b9c0-d1e2-f3a4b5c6d7e8
+
+2026-02-13T09:15:05.123Z [WARN]  auth-service pod/auth-service-5d8c7f9b64-q3km9 - Error rate threshold exceeded
+  endpoint=/api/auth/login
+  error_rate=100.0%
+  window=60s
+  total_requests=247
+  failed_requests=247
+  error_type=TypeError
+
+2026-02-13T09:15:10.456Z [ERROR] auth-service pod/auth-service-5d8c7f9b64-q3km9 - Repeated failure summary
+  endpoint=/api/auth/login
+  errors_in_last_30s=312
+  unique_error="TypeError: Cannot read property 'id' of null"
+  source=src/services/SessionManager.js:52
+  all_requests_failing=true
+
+2026-02-13T09:15:15.789Z [WARN]  auth-service pod/auth-service-5d8c7f9b64-q3km9 - Health check status changed
+  check=login_endpoint status=unhealthy
+  check=session_creation status=unhealthy
+  check=redis_connectivity status=healthy
+  check=database_connectivity status=healthy
+  check=overall status=critical
+
+2026-02-13T09:15:20.012Z [INFO]  auth-service pod/auth-service-5d8c7f9b64-q3km9 - Debug: authResult object inspection
+  authResult.keys=["authenticated", "permissions", "timestamp"]
+  authResult.user=undefined
+  authResult.authenticated=true
+  note="authService.authenticate() returns { authenticated, permissions, timestamp } but does not include 'user' property"
+
+2026-02-13T09:15:25.345Z [ERROR] auth-service pod/auth-service-5d8c7f9b64-q3km9 - Downstream impact detected
+  service=order-service endpoint=/api/orders error="Authentication token validation failed"
+  service=user-profile endpoint=/api/profile error="Authentication token validation failed"
+  service=payment-service endpoint=/api/payments error="Unauthorized: invalid session"
+
+2026-02-13T09:15:30.001Z [ERROR] auth-service pod/auth-service-5d8c7f9b64-q3km9 - ALERT TRIGGERED: AuthServiceCriticalFailure
+  endpoint=/api/auth/login
+  error_rate=100.0%
+  total_failures_since_incident_start=3847
+  duration_above_threshold=29 seconds
+  impact=all_logins_blocked
