@@ -13,6 +13,7 @@ stages:
   - lint
   - test
   - integration
+  - incident-response
 
 # ---------------------------------------------------------------------------
 # Global defaults
@@ -276,3 +277,54 @@ integration-full-flow:
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       when: manual
+
+# =============================================================================
+# Stage: incident-response
+# =============================================================================
+# This stage is triggered manually or via webhook when a production incident
+# occurs.  It runs the SRE agent pipeline against the project to produce an
+# RCA report and (optionally) a revert MR.
+
+incident-analysis:
+  stage: incident-response
+  variables:
+    INCIDENT_TYPE: "auth_crash"
+  script:
+    - echo "Starting SRE Incident Responder agent..."
+    - echo "Incident type: $INCIDENT_TYPE"
+    - echo "Project ID: $CI_PROJECT_ID"
+    - pip install --quiet anthropic 2>/dev/null || true
+    - |
+      python3 -c "
+      import sys, os, json
+      sys.path.insert(0, '.')
+      sys.path.insert(0, 'agents/alert-orchestrator/tests')
+      sys.path.insert(0, 'agents/context-collector/scripts')
+      sys.path.insert(0, 'agents/root-cause-analyzer/scripts')
+      sys.path.insert(0, 'agents/fix-proposer/scripts')
+      from scripts.simulate_incident import build_incident_payload
+      from server import run_incident_pipeline
+      payload = build_incident_payload(os.environ.get('INCIDENT_TYPE', 'auth_crash'))
+      payload['project_id'] = os.environ.get('CI_PROJECT_ID', '')
+      result = run_incident_pipeline(payload)
+      print(json.dumps(result, indent=2))
+      status = result.get('status', 'unknown')
+      if status == 'completed':
+          print(f'Pipeline completed. Top suspect: {result.get(\"stages\", {}).get(\"rca\", {}).get(\"top_suspect\", {}).get(\"short_id\", \"none\")}')
+      else:
+          print(f'Pipeline finished with status: {status}')
+          sys.exit(1 if status == 'error' else 0)
+      "
+  artifacts:
+    when: always
+    paths:
+      - test-results/
+    expire_in: 30 days
+  allow_failure: true
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "trigger"
+      variables:
+        INCIDENT_TYPE: $INCIDENT_TYPE
+    - if: $CI_PIPELINE_SOURCE == "web"
+      when: manual
+    - if: $RUN_INCIDENT_ANALYSIS == "true"

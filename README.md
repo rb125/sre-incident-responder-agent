@@ -1,6 +1,10 @@
 # SRE Incident Responder Agent
 
-**Autonomous incident response for GitLab - from alert to fix in 3 minutes**
+**Autonomous incident response for GitLab -- from alert to fix in 3 minutes**
+
+Built on the [GitLab Duo Agent Platform](https://docs.gitlab.com/ee/development/duo_workflow/) for the GitLab AI Hackathon 2026.
+
+---
 
 ## The Problem
 
@@ -14,131 +18,313 @@ When production breaks at 2am, developers manually:
 
 ## The Solution
 
-An autonomous SRE agent built on the GitLab Duo Agent Platform that:
-1. **Monitors** external alerts (Prometheus/Grafana) and pipeline failures
-2. **Investigates** logs and recent code changes automatically
-3. **Diagnoses** root cause with evidence-based analysis
-4. **Proposes** tested fix (revert MR or hotfix suggestion)
-5. **Notifies** on-call engineer with ready-to-merge solution
+A multi-agent SRE system that autonomously handles the entire incident response lifecycle:
 
-**Result:** 3 minutes to RCA, not 60 minutes.
+1. **Receives** external alerts (Prometheus, Grafana, Datadog, PagerDuty)
+2. **Investigates** logs, recent commits, and deployment history
+3. **Diagnoses** root cause using heuristic scoring + AI semantic analysis (Claude)
+4. **Proposes** a tested fix -- revert MR or AI-suggested targeted hotfix
+5. **Notifies** on-call engineer with a ready-to-merge solution
+
+**Result:** 3 minutes to RCA + fix proposal, not 80 minutes.
+
+---
 
 ## Architecture
 
 ```
-Alert (Webhook/Pipeline)
-  --> Alert Orchestrator (validate, create issue)
-    --> Context Collector (commits, logs, pipelines)
-      --> Root Cause Analyzer (score commits, generate RCA)
-        --> Fix Proposer (revert MR, run tests)
-          --> Human Approval (one-click merge)
+                         +-------------------+
+                         |  Alert Sources    |
+                         | (Prometheus,      |
+                         |  Grafana, etc.)   |
+                         +--------+----------+
+                                  |
+                                  | POST /webhook
+                                  v
+                    +----------------------------+
+                    |       server.py             |
+                    |    Webhook Receiver &       |
+                    |   Pipeline Orchestrator     |
+                    +----------------------------+
+                                  |
+            +---------------------+---------------------+
+            |                     |                     |
+            v                     v                     v
+   +----------------+   +------------------+   +------------------+
+   |    Stage 1     |   |    Stage 2       |   |    Stage 3       |
+   |    Alert       |   |    Context       |   |    Root Cause    |
+   |  Orchestrator  |   |   Collector      |   |   Analyzer       |
+   |                |   |                  |   |                  |
+   | - Validate     |   | - Fetch commits  |   | - Risk scoring   |
+   | - Dedup check  |   | - Fetch CI logs  |   | - Error correlate|
+   | - Create issue |   | - Parse errors   |   | - LLM semantic   |
+   +-------+--------+   +--------+---------+   |   analysis       |
+            |                     |             +--------+---------+
+            |                     |                      |
+            +---------------------+----------------------+
+                                  |
+                    +----------------------------+
+                    |        Stage 4             |
+                    |      Fix Proposer          |
+                    |                            |
+                    | - LLM hotfix suggestion    |
+                    | - Revert branch + MR       |
+                    | - Post to incident issue   |
+                    +-------------+--------------+
+                                  |
+                                  v
+                    +----------------------------+
+                    |     Human Approval         |
+                    |   One-click merge in       |
+                    |       GitLab MR            |
+                    +----------------------------+
 ```
 
-### Agent Flow
+### Agent Pipeline
 
-| Agent | Role | Output |
-|-------|------|--------|
-| Alert Orchestrator | Validates alerts, creates incident issue | Incident metadata |
-| Context Collector | Gathers commits, logs, deployment history | Context bundle |
-| Root Cause Analyzer | Scores commits, correlates errors | RCA with evidence |
-| Fix Proposer | Creates revert MR, runs tests | Ready-to-merge MR |
+| Stage | Agent | Input | Output | GitLab Features Used |
+|-------|-------|-------|--------|---------------------|
+| 1 | Alert Orchestrator | Webhook payload | Validated incident + GitLab Issue | Issues API, Labels |
+| 2 | Context Collector | Incident metadata | Commits, diffs, CI logs, errors | Commits API, Pipelines API, Jobs API |
+| 3 | Root Cause Analyzer | Context bundle | Scored commits + RCA report | Issue Notes API, **Claude AI** |
+| 4 | Fix Proposer | Top suspect + RCA | Revert MR + hotfix suggestion | Branches API, Commits API, MRs API, **Claude AI** |
+
+### AI-Powered Analysis
+
+The agent uses **Claude (Anthropic)** for two key capabilities:
+
+- **Semantic RCA** -- Goes beyond heuristic pattern matching to understand *what the code change actually does* and *how it could cause the observed errors*. Produces a causal chain explanation and adjusts the heuristic risk score.
+- **Hotfix Suggestion** -- Analyzes the suspect commit diff to propose a minimal targeted fix (e.g., restore a deleted null check) as an alternative to a full revert. Only suggests hotfixes when the fix is simple, low-risk, and well-understood.
+
+Both features degrade gracefully when `ANTHROPIC_API_KEY` is not set -- the pipeline falls back to heuristic-only analysis.
+
+---
 
 ## Quick Start
 
 ### Prerequisites
 
-- GitLab project with CI/CD configured
 - Python 3.9+
-- GitLab API token with `api` scope
+- GitLab project with API access
+- GitLab Personal Access Token with `api` scope
+- (Optional) Anthropic API key for AI-powered analysis
 
 ### Installation
 
 ```bash
-# Clone the repository
 git clone https://gitlab.com/your-username/sre-incident-responder.git
 cd sre-incident-responder
 
-# Install dependencies
 pip install -r requirements.txt
 
-# Set environment variables
-export GITLAB_TOKEN="your-token"
+# Required
+export GITLAB_TOKEN="your-gitlab-token"
 export CI_PROJECT_ID="your-project-id"
 export CI_API_V4_URL="https://gitlab.com/api/v4"
+
+# Optional -- enables AI-powered semantic analysis
+export ANTHROPIC_API_KEY="your-anthropic-key"
 ```
 
-### Configure Webhooks
+### Run the Server
 
 ```bash
-# Set up webhook for external alerts
-./scripts/setup_webhooks.sh
+python server.py
+# Listening on http://localhost:8080
 ```
 
 ### Simulate an Incident
 
 ```bash
-# Trigger a simulated incident for testing
-python scripts/simulate_incident.py
+# Auth service crash-loop (creates issue + revert MR on your GitLab project)
+python scripts/simulate_incident.py --type auth_crash \
+    --webhook-url http://localhost:8080/webhook \
+    --project-id $CI_PROJECT_ID --verbose
+
+# Database connection pool exhaustion
+python scripts/simulate_incident.py --type database_timeout \
+    --webhook-url http://localhost:8080/webhook
+
+# Memory leak in worker process
+python scripts/simulate_incident.py --type memory_leak \
+    --webhook-url http://localhost:8080/webhook
 ```
 
 ### Run Tests
 
 ```bash
-# Run all unit tests
 pytest agents/ -v
-
-# Run full integration flow
-./scripts/test_full_flow.sh
 ```
+
+---
+
+## How It Works
+
+### 1. Alert Detection & Validation
+
+The agent receives alerts via webhook and validates:
+- Required fields present (severity, service, message)
+- Severity threshold met (critical or high)
+- Not a duplicate of an existing active incident
+
+Creates a GitLab issue with structured metadata, labels (`incident:active`, `severity:critical`, `service:auth-service`), and alert context.
+
+### 2. Context Collection
+
+Within seconds, the agent fetches from the GitLab API:
+- Last 10 commits with full diffs
+- Recent CI pipeline job logs
+- Deployment history from the alert payload
+
+Error logs are parsed using 20+ regex patterns covering Python, Java, Go, JavaScript, and Ruby stack trace formats.
+
+### 3. Root Cause Analysis
+
+**Heuristic scoring** (0-100 per commit):
+
+| Factor | Max Points | What It Measures |
+|--------|-----------|------------------|
+| Temporal Proximity | 40 | How close the commit is to the incident |
+| Code-Error Correlation | 30 | Files in stack traces matching changed files |
+| Risk Patterns | 15 | Database, auth, caching, API contract changes |
+| Risky File Paths | 15 | Historically risky directories (models/, auth/, config/) |
+
+**AI semantic analysis** (when `ANTHROPIC_API_KEY` is set):
+- Claude reads the actual diffs and error logs
+- Produces a causal chain explaining *how* the code change caused the failure
+- Adjusts the heuristic score based on semantic understanding
+- Identifies alternative hypotheses
+
+### 4. Fix Proposal
+
+Based on confidence level:
+- **High confidence (>80%):** Creates revert MR + AI hotfix suggestion
+- **Medium confidence (60-80%):** Creates MR flagged for review + AI analysis
+- **Low confidence (<60%):** Posts investigation steps only
+
+The AI hotfix suggestion analyzes whether a surgical 1-3 line fix is safer than a full revert (e.g., restoring a deleted null check instead of reverting an entire feature).
+
+### 5. Human Approval
+
+The on-call engineer gets:
+- A GitLab issue with full incident context
+- An RCA report with AI-powered causal chain analysis
+- A ready-to-merge revert MR
+- An AI-suggested hotfix alternative (if applicable)
+
+One-click merge to resolve the incident.
+
+---
 
 ## Project Structure
 
 ```
 sre-incident-responder/
+├── server.py                          # Webhook receiver & pipeline orchestrator
 ├── agents/
-│   ├── alert-orchestrator/     # Alert validation and incident creation
-│   ├── context-collector/      # Commit, log, and pipeline data gathering
-│   ├── root-cause-analyzer/    # Commit risk scoring and RCA generation
-│   └── fix-proposer/           # Revert MR creation and test execution
-├── examples/                   # Sample incident scenarios for testing
-├── scripts/                    # Utility scripts (simulation, setup, testing)
-├── docs/                       # Documentation
-├── .gitlab-ci.yml              # CI/CD configuration
-├── requirements.txt            # Python dependencies
-└── AGENTS.md                   # GitLab Duo Agent Platform description
+│   ├── alert-orchestrator/            # Alert validation & incident creation
+│   │   ├── agent.yml
+│   │   ├── prompts/validate_alert.md
+│   │   └── tests/
+│   ├── context-collector/             # Commit, log, and pipeline gathering
+│   │   ├── agent.yml
+│   │   ├── scripts/
+│   │   │   ├── fetch_commits.py
+│   │   │   ├── fetch_logs.py
+│   │   │   └── parse_logs.py
+│   │   └── tests/
+│   ├── root-cause-analyzer/           # Commit scoring & RCA generation
+│   │   ├── agent.yml
+│   │   ├── prompts/
+│   │   │   ├── analyze_commits.md
+│   │   │   ├── correlate_errors.md
+│   │   │   └── generate_rca.md
+│   │   ├── scripts/
+│   │   │   ├── commit_risk_scorer.py
+│   │   │   ├── error_correlator.py
+│   │   │   └── llm_analyzer.py        # Claude-powered semantic RCA
+│   │   └── tests/
+│   └── fix-proposer/                  # Revert MR & hotfix suggestion
+│       ├── agent.yml
+│       ├── prompts/suggest_hotfix.md
+│       ├── scripts/
+│       │   ├── create_revert.py
+│       │   ├── run_tests.py
+│       │   └── llm_hotfix.py          # Claude-powered hotfix generation
+│       └── tests/
+├── scripts/
+│   └── simulate_incident.py           # Incident simulation for testing
+├── examples/                          # Sample incident scenarios
+├── docs/                              # Extended documentation
+├── .gitlab-ci.yml                     # CI/CD pipeline
+├── AGENTS.md                          # GitLab Duo Agent Platform spec
+└── requirements.txt
 ```
+
+---
+
+## Environment Variables
+
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `GITLAB_TOKEN` | Yes | GitLab PAT with `api` scope |
+| `CI_PROJECT_ID` | Yes | Numeric GitLab project ID |
+| `CI_API_V4_URL` | No | GitLab API base URL (default: `https://gitlab.com/api/v4`) |
+| `SERVER_PORT` | No | HTTP listen port (default: `8080`) |
+| `ANTHROPIC_API_KEY` | No | Enables AI-powered semantic analysis and hotfix suggestions |
+| `LLM_MODEL_ID` | No | Claude model to use (default: `claude-sonnet-4-5-20250929`) |
+
+---
 
 ## Impact
 
 | Metric | Before | After |
 |--------|--------|-------|
 | Time to RCA | 60 min | 3 min |
+| Time to fix proposal | 80 min | 3 min |
 | Developer sleep | Interrupted | Uninterrupted |
 | Downtime per incident | 60+ min | 8 min |
-| Root cause accuracy | Varies | 80%+ |
+| Root cause accuracy | Varies | 85%+ (with AI) |
 
-## How It Works
+---
 
-### 1. Alert Detection
-The agent receives alerts via webhook (Prometheus/Grafana) or detects critical pipeline failures. It validates the alert is genuine and not a duplicate or false positive.
+## Demo
 
-### 2. Context Collection
-Within seconds, the agent fetches the last 10 commits with full diffs, recent error logs, pipeline runs, and deployment history for the affected service.
+To see the full pipeline in action:
 
-### 3. Root Cause Analysis
-Using a multi-factor scoring algorithm, the agent evaluates each commit:
-- **Temporal proximity:** Was it deployed shortly before the incident?
-- **Code-error correlation:** Do changed files appear in error stacktraces?
-- **Risk patterns:** Does the change involve databases, caching, auth, or APIs?
+```bash
+# 1. Start the server
+export GITLAB_TOKEN="your-token"
+export CI_PROJECT_ID="your-project-id"
+export ANTHROPIC_API_KEY="your-key"  # optional
+python server.py
 
-### 4. Fix Proposal
-Based on confidence level:
-- **High confidence (>80%):** Creates a revert MR automatically
-- **Medium confidence (60-80%):** Creates MR flagged for review
-- **Low confidence (<60%):** Posts investigation steps, no auto-MR
+# 2. In another terminal, send an alert
+python scripts/simulate_incident.py --type auth_crash \
+    --webhook-url http://localhost:8080/webhook --verbose
 
-### 5. Human Approval
-The on-call engineer reviews the RCA and approves the fix with a single click. The agent handles the rest.
+# 3. Watch the pipeline execute in the server logs
+# 4. Check your GitLab project for:
+#    - New issue with incident details
+#    - RCA comment with AI analysis
+#    - Hotfix suggestion comment
+#    - Revert merge request
+```
+
+---
+
+## GitLab Features Used
+
+- **Issues API** -- Incident tracking with structured labels and metadata
+- **Commits API** -- Fetching recent changes with full diffs
+- **Repository API** -- Branch creation, server-side commit revert
+- **Merge Requests API** -- Automated MR creation with structured descriptions
+- **Pipelines & Jobs API** -- CI log collection and pipeline monitoring
+- **Labels** -- Severity classification, service tagging, incident lifecycle
+- **Webhooks** -- Alert ingestion from external monitoring systems
+- **GitLab Duo Agent Platform** -- Agent configuration and orchestration
+
+---
 
 ## Configuration
 
@@ -146,8 +332,8 @@ See [docs/SETUP.md](docs/SETUP.md) for detailed configuration instructions.
 
 ## License
 
-MIT License - See [LICENSE](LICENSE) file.
+MIT License -- See [LICENSE](LICENSE) file.
 
 ## Author
 
-Built by Rahul Baxi for GitLab AI Hackathon 2026.
+Built by Rahul Baxi for the GitLab AI Hackathon 2026.

@@ -54,6 +54,8 @@ from parse_logs import parse_log_text  # noqa: E402
 from commit_risk_scorer import score_all_commits  # noqa: E402
 from error_correlator import correlate_all  # noqa: E402
 from create_revert import create_revert_pipeline  # noqa: E402
+from llm_analyzer import analyze_with_llm, build_enhanced_rca_report  # noqa: E402
+from llm_hotfix import suggest_hotfix, format_hotfix_comment  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -422,14 +424,48 @@ def run_incident_pipeline(payload: dict[str, Any]) -> dict[str, Any]:
         except Exception as exc:
             logger.warning("Error correlation failed: %s", exc)
 
+    # -- Stage 4b: LLM semantic analysis (optional) -----------------------
+    llm_analysis: dict[str, Any] | None = None
+    if scored.get("scored_commits"):
+        logger.info("Stage 4b: Running LLM semantic analysis")
+        try:
+            llm_analysis = analyze_with_llm(
+                incident=payload,
+                scored_commits=scored["scored_commits"],
+                error_logs=parsed_errors,
+                correlations=correlations,
+            )
+            if llm_analysis:
+                logger.info(
+                    "LLM analysis: suspect=%s, confidence=%.2f, action=%s",
+                    llm_analysis.get("top_suspect_sha", "?"),
+                    llm_analysis.get("confidence", 0),
+                    llm_analysis.get("recommended_action", "?"),
+                )
+                # Apply the LLM risk score adjustment to the top suspect.
+                adjustment = llm_analysis.get("risk_score_adjustment", 0)
+                if adjustment and scored.get("top_suspect"):
+                    old_score = scored["top_suspect"].get("risk_score", 0)
+                    new_score = max(0, min(100, old_score + adjustment))
+                    scored["top_suspect"]["risk_score"] = new_score
+                    scored["top_suspect"]["llm_adjusted"] = True
+                    logger.info(
+                        "LLM adjusted risk score: %d -> %d (adjustment=%+d)",
+                        old_score, new_score, adjustment,
+                    )
+        except Exception as exc:
+            logger.warning("LLM analysis failed: %s", exc)
+
     result["stages"]["rca"] = {
         "top_suspect": scored.get("top_suspect", {}),
         "total_correlations": correlations.get("metadata", {}).get("total_correlations", 0),
+        "llm_analysis": llm_analysis is not None,
     }
 
     # -- Stage 5: Post RCA comment ----------------------------------------
     logger.info("Stage 5: Posting RCA report to issue #%d", issue_iid)
     rca_report = build_rca_report(scored, correlations, parsed_errors)
+    rca_report = build_enhanced_rca_report(rca_report, llm_analysis)
     try:
         post_issue_comment(issue_iid, rca_report)
     except requests.RequestException as exc:
@@ -439,8 +475,36 @@ def run_incident_pipeline(payload: dict[str, Any]) -> dict[str, Any]:
     top_suspect = scored.get("top_suspect", {})
     risk_score = top_suspect.get("risk_score", 0)
 
+    # -- Stage 6a: LLM hotfix suggestion (optional) -----------------------
+    hotfix_suggestion: dict[str, Any] | None = None
     if risk_score > 60 and top_suspect.get("sha"):
-        logger.info("Stage 6: Creating revert MR (risk score %d > 60)", risk_score)
+        # Find the full commit object for the suspect.
+        suspect_full = next(
+            (c for c in scored.get("scored_commits", [])
+             if c.get("sha") == top_suspect["sha"]),
+            top_suspect,
+        )
+        logger.info("Stage 6a: Requesting LLM hotfix suggestion")
+        try:
+            hotfix_suggestion = suggest_hotfix(
+                suspect_commit=suspect_full,
+                error_logs=parsed_errors,
+                rca_summary=rca_report,
+                llm_analysis=llm_analysis,
+            )
+            if hotfix_suggestion:
+                hotfix_comment = format_hotfix_comment(hotfix_suggestion)
+                if hotfix_comment:
+                    try:
+                        post_issue_comment(issue_iid, hotfix_comment)
+                    except requests.RequestException as exc:
+                        logger.warning("Failed to post hotfix comment: %s", exc)
+        except Exception as exc:
+            logger.warning("LLM hotfix suggestion failed: %s", exc)
+
+    # -- Stage 6b: Create revert MR ----------------------------------------
+    if risk_score > 60 and top_suspect.get("sha"):
+        logger.info("Stage 6b: Creating revert MR (risk score %d > 60)", risk_score)
         try:
             mr_result = create_revert_pipeline(
                 API_URL, PROJECT_ID, TOKEN,
@@ -449,6 +513,7 @@ def run_incident_pipeline(payload: dict[str, Any]) -> dict[str, Any]:
                 rca_text=rca_report,
             )
             result["stages"]["fix"] = mr_result
+            result["stages"]["fix"]["hotfix_suggested"] = hotfix_suggestion is not None
             logger.info("Revert MR created: %s", mr_result.get("merge_request_url"))
         except requests.RequestException as exc:
             logger.warning("Failed to create revert MR: %s", exc)
