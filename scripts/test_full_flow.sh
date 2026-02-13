@@ -57,6 +57,8 @@ DRY_RUN="${DRY_RUN:-0}"
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-120}"
 CI_PROJECT_ID="${CI_PROJECT_ID:-12345}"
 GITLAB_API_URL="${GITLAB_API_URL:-https://gitlab.com/api/v4}"
+AUTO_START_SERVER="${AUTO_START_SERVER:-1}"
+SERVER_PID=""
 
 # ---------------------------------------------------------------------------
 # Colour helpers
@@ -102,6 +104,71 @@ record_skip() {
     (( SKIPPED++ ))
     skip "$@"
 }
+
+# ---------------------------------------------------------------------------
+# Server management
+# ---------------------------------------------------------------------------
+
+start_server() {
+    if [[ "$AUTO_START_SERVER" != "1" ]]; then
+        return
+    fi
+
+    if [[ "$DRY_RUN" == "1" ]]; then
+        return
+    fi
+
+    # Only start if the webhook URL points to localhost
+    if [[ ! "$WEBHOOK_URL" =~ localhost|127\.0\.0\.1 ]]; then
+        info "Webhook URL is not localhost -- assuming external server is running."
+        return
+    fi
+
+    local server_script="${PROJECT_ROOT}/server.py"
+    if [[ ! -f "$server_script" ]]; then
+        info "server.py not found -- skipping auto-start."
+        return
+    fi
+
+    # Extract port from the webhook URL (default 8080)
+    local port
+    port=$(echo "$WEBHOOK_URL" | grep -oP ':\K[0-9]+(?=/)')
+    port="${port:-8080}"
+
+    # Check if something is already listening on the port
+    if command -v lsof &>/dev/null && lsof -i :"$port" &>/dev/null; then
+        info "Port ${port} already in use -- assuming server is running."
+        return
+    fi
+
+    info "Starting webhook server on port ${port} ..."
+    SERVER_PORT="$port" python3 "$server_script" &
+    SERVER_PID=$!
+
+    # Wait for server to be ready
+    local retries=0
+    while (( retries < 20 )); do
+        if curl --silent --fail "http://localhost:${port}/health" &>/dev/null; then
+            info "Server ready (PID ${SERVER_PID})."
+            return
+        fi
+        sleep 0.5
+        (( retries++ ))
+    done
+    fail "Server did not become ready within 10 seconds."
+}
+
+stop_server() {
+    if [[ -n "$SERVER_PID" ]] && kill -0 "$SERVER_PID" 2>/dev/null; then
+        info "Stopping webhook server (PID ${SERVER_PID})."
+        kill "$SERVER_PID" 2>/dev/null || true
+        wait "$SERVER_PID" 2>/dev/null || true
+        SERVER_PID=""
+    fi
+}
+
+# Ensure server is stopped on exit
+trap stop_server EXIT
 
 # ---------------------------------------------------------------------------
 # Step 1: Unit tests
@@ -381,6 +448,7 @@ main() {
     info "Date           : $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
 
     run_unit_tests
+    start_server
     simulate_incident
     verify_artefacts
 
