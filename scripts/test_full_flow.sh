@@ -158,7 +158,7 @@ simulate_incident() {
 
     # First, verify the script can produce a valid JSON payload.
     local payload
-    payload=$(python3 "$simulator" --type "$INCIDENT_TYPE" --project-id "$CI_PROJECT_ID" 2>/dev/null)
+    payload=$(WEBHOOK_URL="" python3 "$simulator" --type "$INCIDENT_TYPE" --project-id "$CI_PROJECT_ID" 2>/dev/null)
 
     if [[ -z "$payload" ]]; then
         record_fail "simulate_incident.py produced empty output."
