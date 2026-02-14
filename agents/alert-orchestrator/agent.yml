@@ -4,7 +4,7 @@
 # Part of: SRE Incident Responder - GitLab Duo Agent Platform
 #
 # This agent is the entry point of the incident response pipeline. It receives
-# alerts from external monitoring systems (Prometheus, Grafana, PagerDuty) via
+# alerts from external monitoring systems (Grafana, PagerDuty, Datadog) via
 # webhook and from GitLab pipeline failure events. It validates incoming alerts
 # to filter out duplicates and false positives, then creates a structured
 # incident tracking issue and triggers the downstream investigation workflow.
@@ -26,8 +26,8 @@ description: >
 
 triggers:
   # -- External alert webhook ------------------------------------------------
-  # Accepts POST requests from Prometheus Alertmanager, Grafana, PagerDuty,
-  # Datadog, or any system capable of sending JSON payloads.
+  # Accepts POST requests from Grafana Alerting, PagerDuty, Datadog,
+  # or any system capable of sending JSON payloads.
   - type: webhook
     endpoint: /incident-alert
     method: POST
@@ -65,8 +65,8 @@ triggers:
         - name: source
           type: string
           description: >
-            Originating monitoring system (e.g., "prometheus", "grafana",
-            "pagerduty", "datadog").
+            Originating monitoring system (e.g., "grafana", "pagerduty",
+            "datadog").
         - name: metrics
           type: object
           description: >

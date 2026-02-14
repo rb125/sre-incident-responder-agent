@@ -134,7 +134,7 @@ Scene-by-scene script for the 3-minute video demonstration of the SRE Incident R
 
 ### Voiceover Text
 
-> "Let's trigger a simulated incident. I am sending a database connection timeout alert to the agent's webhook endpoint. This is the same JSON payload that Prometheus Alertmanager or Grafana would send.
+> "Let's trigger a simulated incident. I am sending a database connection timeout alert to the agent's webhook endpoint. This is the same JSON payload that Grafana Alerting would send.
 >
 > Within seconds, the Alert Orchestrator validates the alert, confirms it is not a duplicate, and creates a GitLab issue to track the incident. You can see the structured metadata: severity, service, metrics at alert time.
 >

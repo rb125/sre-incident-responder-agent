@@ -59,7 +59,7 @@ Fix Proposer
 
 ## Platform Features Used
 
-- **Webhook Triggers:** For external alert ingestion (Prometheus, Grafana)
+- **Webhook Triggers:** For external alert ingestion (Grafana, Datadog, PagerDuty)
 - **Pipeline Event Triggers:** For GitLab CI failure detection
 - **Custom Events:** For inter-agent communication
 - **GitLab API Tools:** For commits, MRs, issues, pipelines

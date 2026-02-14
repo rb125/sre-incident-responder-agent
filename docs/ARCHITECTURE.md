@@ -23,8 +23,8 @@ The SRE Incident Responder is a **four-agent pipeline** built on the GitLab Duo 
 
 ```
                     External Monitoring                     GitLab CI/CD
-                    (Prometheus, Grafana,                   Pipeline Events
-                     Datadog, PagerDuty)
+                    (Grafana, Datadog,                      Pipeline Events
+                     PagerDuty)
                            |                                     |
                            v                                     v
                   +------------------+      +--------------------+
@@ -130,9 +130,9 @@ Emitted by the Alert Orchestrator after creating the incident issue.
   "service": "payment-api",
   "message": "Error rate exceeded 10% on payment-api",
   "timestamp": "2025-01-15T10:30:00Z",
-  "source": "prometheus",
+  "source": "grafana",
   "metrics": { "error_rate": 10.5, "latency_p99": 6200 },
-  "alert_id": "alert-prom-001",
+  "alert_id": "alert-graf-001",
   "validation_confidence": 0.9
 }
 ```

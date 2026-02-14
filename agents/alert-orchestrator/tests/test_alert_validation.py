@@ -31,8 +31,8 @@ def critical_alert_payload() -> dict:
         "service": "payment-api",
         "message": "Error rate exceeded 10% on payment-api",
         "timestamp": "2025-01-15T10:30:00Z",
-        "source": "prometheus",
-        "alert_id": "alert-prom-001",
+        "source": "grafana",
+        "alert_id": "alert-graf-001",
         "metrics": {
             "error_rate": 10.5,
             "latency_p99": 6200,
@@ -330,7 +330,7 @@ class TestMissingRequiredFields:
         assert "service" in result["reason"]
 
     def test_missing_all_required_fields(self):
-        payload = {"message": "Something broke", "source": "prometheus"}
+        payload = {"message": "Something broke", "source": "grafana"}
         result = validate_alert_payload(payload)
         assert result["is_valid"] is False
         assert "severity" in result["reason"]

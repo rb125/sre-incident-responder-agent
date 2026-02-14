@@ -20,7 +20,7 @@ When production breaks at 2am, developers manually:
 
 A multi-agent SRE system that autonomously handles the entire incident response lifecycle:
 
-1. **Receives** external alerts (Prometheus, Grafana, Datadog, PagerDuty)
+1. **Receives** external alerts (Grafana, Datadog, PagerDuty)
 2. **Investigates** logs, recent commits, and deployment history
 3. **Diagnoses** root cause using heuristic scoring + AI semantic analysis (Claude)
 4. **Proposes** a tested fix -- revert MR or AI-suggested targeted hotfix
@@ -55,8 +55,8 @@ A multi-agent SRE system that autonomously handles the entire incident response 
 ```
                          +-------------------+
                          |  Alert Sources    |
-                         | (Prometheus,      |
-                         |  Grafana, etc.)   |
+                         | (Grafana, Datadog,|
+                         |  PagerDuty, etc.) |
                          +--------+----------+
                                   |
                                   | POST /webhook

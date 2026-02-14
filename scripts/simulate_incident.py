@@ -2,7 +2,7 @@
 """Simulate a production incident for demo and testing purposes.
 
 This script generates realistic alert payloads that mimic what monitoring
-systems (Prometheus Alertmanager, Datadog, PagerDuty, etc.) would send
+systems (Grafana Alerting, Datadog, PagerDuty, etc.) would send
 when a production incident occurs.  It can either print the payload to
 stdout for local inspection or POST it as a webhook to a running instance
 of the SRE Incident Responder agent.
@@ -92,7 +92,7 @@ def _build_database_timeout_payload(project_id: int) -> dict[str, Any]:
         "type": "database_timeout",
         "severity": "critical",
         "timestamp": _now_utc(),
-        "source": "prometheus-alertmanager",
+        "source": "grafana",
         "alert": {
             "name": "PostgresConnectionPoolExhausted",
             "status": "firing",
@@ -237,7 +237,7 @@ def _build_memory_leak_payload(project_id: int) -> dict[str, Any]:
         "type": "memory_leak",
         "severity": "high",
         "timestamp": _now_utc(),
-        "source": "prometheus-alertmanager",
+        "source": "grafana",
         "alert": {
             "name": "HighMemoryUsage",
             "status": "firing",

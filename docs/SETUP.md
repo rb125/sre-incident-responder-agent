@@ -31,7 +31,6 @@ Before you begin, ensure you have the following:
 
 To receive real alerts, you need one of the following configured to send webhooks:
 
-- Prometheus Alertmanager
 - Grafana Alerting
 - Datadog Monitors
 - PagerDuty Webhooks
@@ -201,26 +200,17 @@ If you prefer to set up the webhook manually:
 
 ### Configuring External Alert Sources
 
-#### Prometheus Alertmanager
-
-Add a webhook receiver to your `alertmanager.yml`:
-
-```yaml
-receivers:
-  - name: 'sre-incident-responder'
-    webhook_configs:
-      - url: 'https://your-responder-host/incident-alert'
-        send_resolved: false
-        http_config:
-          bearer_token: 'your-alert-webhook-secret'
-```
-
-#### Grafana
+#### Grafana Alerting
 
 1. Go to **Alerting > Contact points**.
 2. Add a new contact point of type **Webhook**.
 3. Set the URL to `https://your-responder-host/incident-alert`.
-4. Configure HTTP headers to include your authentication secret.
+4. Under **Optional webhook settings**, add an HTTP header:
+   - **Name:** `Authorization`
+   - **Value:** `Bearer your-alert-webhook-secret`
+5. Set **HTTP Method** to `POST`.
+6. Click **Save contact point**.
+7. Create or update a **Notification policy** to route alerts to this contact point.
 
 ---
 
