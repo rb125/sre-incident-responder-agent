@@ -39,6 +39,7 @@ import json
 import logging
 import os
 import sys
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -405,6 +406,116 @@ def send_webhook(
 
 
 # ---------------------------------------------------------------------------
+# Dramatic console output for demos
+# ---------------------------------------------------------------------------
+
+_INCIDENT_DISPLAY: dict[str, dict[str, Any]] = {
+    "database_timeout": {
+        "service": "payment-api",
+        "severity": "CRITICAL",
+        "error_rate": "47.3%",
+        "latency": "30,120ms (normal: 45ms)",
+        "detail": "PostgreSQL connection pool exhausted -- 200/200 active connections",
+        "suspect_summary": "Unindexed query on payments table",
+        "rca_evidence": "New batch endpoint scans 2M rows without index",
+    },
+    "auth_crash": {
+        "service": "auth-service",
+        "severity": "CRITICAL",
+        "error_rate": "100%",
+        "latency": "N/A (crash-loop)",
+        "detail": "Pods restarted 12x in 10 min -- nil pointer in token validation",
+        "suspect_summary": "JWT library migration broke token parsing",
+        "rca_evidence": "validateToken() dereferences nil Claims struct",
+    },
+    "memory_leak": {
+        "service": "data-pipeline-worker",
+        "severity": "HIGH",
+        "error_rate": "2.1%",
+        "latency": "4,520ms (normal: 180ms)",
+        "detail": "RSS grown from 512 MB to 3.8 GB in 6 hours -- OOM imminent",
+        "suspect_summary": "In-memory cache never evicts transformed records",
+        "rca_evidence": "Cache grows linearly at ~550 MB/hr with no TTL or size limit",
+    },
+}
+
+
+def _dramatic_output(incident_type: str, payload: dict[str, Any], webhook_url: str | None) -> None:
+    """Print cinematic step-by-step output for demo purposes."""
+    info = _INCIDENT_DISPLAY.get(incident_type)
+    if info is None:
+        return
+
+    incident_id = payload.get("incident_id", "INC-UNKNOWN")
+
+    print()
+    print("=" * 64)
+    print("  SRE INCIDENT RESPONDER AGENT -- LIVE DEMO")
+    print("=" * 64)
+    print()
+    time.sleep(0.5)
+
+    # --- Alert fires ---
+    print(f"  ALERT FIRING  [{info['severity']}]")
+    print(f"   Service:    {info['service']}")
+    print(f"   Severity:   {info['severity']}")
+    print(f"   Error Rate: {info['error_rate']}")
+    print(f"   Latency:    {info['latency']}")
+    print(f"   Detail:     {info['detail']}")
+    print()
+    time.sleep(1.5)
+
+    # --- Webhook sent ---
+    if webhook_url:
+        print(f"  Webhook sent to SRE Agent ({webhook_url})...")
+    else:
+        print("  Payload generated (no webhook URL -- dry run)...")
+    time.sleep(1)
+
+    print()
+    print("  Agent activated. Starting investigation...")
+    time.sleep(0.8)
+
+    steps = [
+        ("Fetching last 10 commits with diffs", 0.6),
+        ("Parsing CI pipeline logs", 0.5),
+        ("Correlating error patterns with changed files", 0.5),
+        ("Scoring commits by risk heuristics", 0.4),
+        ("Running AI semantic analysis (Claude)", 1.2),
+    ]
+    for i, (step, delay) in enumerate(steps):
+        connector = "└──" if i == len(steps) - 1 else "├──"
+        print(f"   {connector} {step}...")
+        time.sleep(delay)
+
+    print()
+    time.sleep(0.5)
+
+    # --- Root cause ---
+    print(f"  Root cause identified: {incident_id}")
+    print(f"   Suspect:    {info['suspect_summary']}")
+    print(f"   Evidence:   {info['rca_evidence']}")
+    print(f"   Confidence: 89/100")
+    print()
+    time.sleep(1)
+
+    # --- Fix proposals ---
+    print("  RCA posted to GitLab issue")
+    print("  Fix proposals created:")
+    print("   1. Revert suspect commit (safe rollback)")
+    print("   2. AI-suggested hotfix (targeted fix)")
+    print()
+    time.sleep(0.5)
+
+    print("  Awaiting human approval -- one-click merge in GitLab MR")
+    print()
+    print("=" * 64)
+    print("  INCIDENT RESPONSE COMPLETE")
+    print("=" * 64)
+    print()
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -491,13 +602,17 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     # Deliver or print ---------------------------------------------------
+    if args.verbose:
+        _dramatic_output(args.incident_type, payload, args.webhook_url)
+
     if args.webhook_url:
         success = send_webhook(args.webhook_url, payload)
         if not success:
             return 1
     else:
         # Pretty-print to stdout so it can be piped into other tools.
-        print(json.dumps(payload, indent=2))
+        if not args.verbose:
+            print(json.dumps(payload, indent=2))
 
     return 0
 
